@@ -1073,21 +1073,97 @@ fn command() -> clap::Command {
         )
         .subcommand(
             clap::Command::new("stage1-build")
-                .about("The stage1 release's LLVM/LLD build asset")
+                .about("Publish, restore and check the stage1 release's LLVM/LLD asset")
                 .subcommand_required(true)
                 .arg_required_else_help(true)
                 .subcommand(
                     clap::Command::new("check")
                         .about("Check that an LLVM/LLD build tree is complete")
+                        .arg(build_root_arg())
                         .arg(
-                            clap::Arg::new("root")
-                                .long("root")
-                                .value_name("DIR")
-                                .default_value("rust/build/host")
-                                .help("rust/build/<host>: the directory holding llvm/ and lld/"),
+                            clap::Arg::new("report")
+                                .long("report")
+                                .action(clap::ArgAction::SetTrue)
+                                .help(
+                                    "Write complete=true|false to $GITHUB_OUTPUT and always succeed",
+                                ),
+                        ),
+                )
+                .subcommand(
+                    clap::Command::new("resolve")
+                        .about("Print the LLVM build identity and write the step outputs"),
+                )
+                .subcommand(
+                    clap::Command::new("restore")
+                        .about("Download and unpack a published LLVM/LLD build")
+                        .arg(build_root_arg())
+                        .arg(
+                            clap::Arg::new("tag")
+                                .long("tag")
+                                .value_name("TAG")
+                                .required(true)
+                                .help("The release tag the asset lives under"),
+                        )
+                        .arg(
+                            clap::Arg::new("asset")
+                                .long("asset")
+                                .value_name("NAME")
+                                .required(true)
+                                .help("The asset file name inside the release"),
+                        ),
+                )
+                .subcommand(
+                    clap::Command::new("publish")
+                        .about("Package and publish an LLVM/LLD build as a release asset")
+                        .arg(build_root_arg())
+                        .arg(
+                            clap::Arg::new("tag")
+                                .long("tag")
+                                .value_name("TAG")
+                                .required(true),
+                        )
+                        .arg(
+                            clap::Arg::new("asset")
+                                .long("asset")
+                                .value_name("NAME")
+                                .required(true),
+                        )
+                        .arg(
+                            clap::Arg::new("sha")
+                                .long("sha")
+                                .value_name("SHA")
+                                .required(true)
+                                .help("The src/llvm-project commit the tree was built from"),
+                        )
+                        .arg(
+                            clap::Arg::new("host")
+                                .long("host")
+                                .value_name("TRIPLE")
+                                .required(true),
+                        )
+                        .arg(
+                            clap::Arg::new("config")
+                                .long("config")
+                                .value_name("HEX")
+                                .required(true)
+                                .help("The hash of the LLVM build inputs"),
+                        )
+                        .arg(
+                            clap::Arg::new("clang")
+                                .long("clang")
+                                .value_name("MAJOR")
+                                .required(true),
                         ),
                 ),
         )
+}
+
+fn build_root_arg() -> clap::Arg {
+    clap::Arg::new("root")
+        .long("root")
+        .value_name("DIR")
+        .default_value("rust/build/host")
+        .help("rust/build/<host>: the directory holding llvm/ and lld/")
 }
 
 fn target_option(default: &'static str) -> clap::Arg {

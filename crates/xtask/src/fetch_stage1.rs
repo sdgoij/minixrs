@@ -236,6 +236,14 @@ pub(crate) fn download(url: &str, dest: &Path, not_found: &str) -> io::Result<()
     if code == "404" {
         return Err(io::Error::new(io::ErrorKind::NotFound, not_found.to_string()));
     }
+    // `curl` reports `000` for a `file://` URL too, and a missing file there is
+    // the same kind of absence as a 404. The tests and `MINIXRS_STAGE1_BASE`
+    // use `file://` to exercise the fetcher without a network.
+    if let Some(path) = local_file(url)
+        && !path.exists()
+    {
+        return Err(io::Error::new(io::ErrorKind::NotFound, not_found.to_string()));
+    }
     Err(io::Error::other(format!(
         "downloading {url} failed (curl exit {}, HTTP {code}): {}",
         output.status.code().unwrap_or(-1),
@@ -268,8 +276,18 @@ pub(crate) fn verify(asset: &Path, sums: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The local path a `file://` URL names, so a missing local file is reported as
+/// not-found rather than as a `curl` failure.
+fn local_file(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    // An absolute path has a third slash: `file:///tmp/x`.
+    #[cfg(windows)]
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    Some(PathBuf::from(rest))
+}
+
 /// The digest `sums` records for `name`, from a `sha256sum` file.
-fn wanted_hash(sums: &str, name: &str) -> Option<String> {
+pub(crate) fn wanted_hash(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         match fields.as_slice() {
@@ -374,6 +392,21 @@ mod tests {
             Some("bbbb")
         );
         assert_eq!(wanted_hash(sums, "missing.tar.xz"), None);
+    }
+
+    #[test]
+    fn a_file_url_names_a_local_path() {
+        #[cfg(unix)]
+        assert_eq!(
+            local_file("file:///tmp/asset"),
+            Some(PathBuf::from("/tmp/asset"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            local_file("file:///C:/tmp/asset"),
+            Some(PathBuf::from("C:/tmp/asset"))
+        );
+        assert_eq!(local_file("https://example/asset"), None);
     }
 
     #[test]
