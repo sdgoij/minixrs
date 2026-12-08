@@ -11,6 +11,8 @@ use kernel_boot::boot_abort;
 #[cfg(feature = "integration-tests")]
 use kernel_boot::serial_putc;
 use kernel_boot::serial_write;
+#[cfg(not(feature = "integration-tests"))]
+use kernel_boot::serial_write_u64_dec;
 
 // _start entry point — called by QEMU on virt machine.
 // The kernel image is loaded at the start of RAM (0x40000000) by QEMU's
@@ -56,6 +58,314 @@ unsafe extern "C" {
     static __stack_top: u8;
 }
 
+/// Boot page table root physical address (`TTBR0_EL1` on the BSP).
+///
+/// [`enable_mmu`] publishes it once the root is built; each application
+/// processor loads it into its own `TTBR0_EL1` so the two share one address
+/// space. It holds a physical (table) address, which the 1..32 GiB identity
+/// window also makes a valid virtual address.
+static BOOT_PGD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Where an application processor starts and which logical CPU it is.
+///
+/// PSCI `CPU_ON` passes the physical address of one of these as the AP's `x0`
+/// (the PSCI `context` argument), so the fields are read before the AP has any
+/// Rust state of its own. `stack_top` is consumed by [`ap_entry`], `logical` by
+/// [`ap_main`].
+#[cfg(not(feature = "integration-tests"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ApContext {
+    stack_top: u64,
+    logical: u64,
+}
+
+/// One entry per logical CPU, zeroed and filled by the BSP in [`start_aps`]
+/// before it powers the CPU on.
+///
+/// The AP entry reads it with the MMU off, so its address is the array's link
+/// (physical) address. RAM starts at 1 GiB, which the boot page table maps
+/// identity, so the same address resolves before and after the AP turns its MMU
+/// on.
+#[cfg(not(feature = "integration-tests"))]
+static mut AP_CONTEXT: [ApContext; arch_aarch64::cpulocals::MAX_CPUS] = [ApContext {
+    stack_top: 0,
+    logical: 0,
+}; arch_aarch64::cpulocals::MAX_CPUS];
+
+/// Entry point PSCI `CPU_ON` jumps an application processor to.
+///
+/// PSCI enters here at EL1 with `x0` = the `context` the BSP passed (the
+/// address of this CPU's [`ApContext`]), the MMU off and interrupts masked. It
+/// must not run `_start`, which would clear BSS; it installs this CPU's stack
+/// from the context before any Rust code touches memory, then hands the context
+/// to [`ap_main`].
+#[cfg(not(feature = "integration-tests"))]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+unsafe extern "C" fn ap_entry() -> ! {
+    core::arch::naked_asm!(
+        "ldr x1, [x0]",   // x1 = ctx.stack_top
+        "mov sp, x1",
+        "b   {main}",     // ap_main(ctx); x0 still points at the context
+        "1:",             // unreachable: ap_main never returns
+        "wfe",
+        "b   1b",
+        main = sym ap_main,
+    );
+}
+
+/// Per-CPU setup an application processor runs before it halts.
+///
+/// The logical id comes from the [`ApContext`] the BSP published, not from the
+/// hardware: in this milestone the AP does not run the scheduler, so it only
+/// needs the id the BSP assigned it for the ready handshake.
+/// `cpulocals::current_cpu_index()` stays 0 until M5 reads the per-CPU identity
+/// back.
+#[cfg(not(feature = "integration-tests"))]
+unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
+    // SAFETY: `ctx` is the address of one entry in the static `AP_CONTEXT`
+    // array, which the BSP filled before powering this CPU on and which lives
+    // for the rest of the boot. It is read with the MMU off at its physical
+    // (identity) address.
+    let logical = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*ctx).logical)) };
+
+    // PSCI enters the AP at the EL the caller used, which is EL1 here, so the
+    // EL2 drop is defensive. It mirrors `kmain`'s sequence; the extra `sp_el1`
+    // carry-over keeps the stack `ap_entry` installed if the AP really did start
+    // at EL2 (SP_EL2 and SP_EL1 are banked registers).
+    unsafe {
+        core::arch::asm!(
+            "mrs {tmp}, CurrentEL",
+            "cmp {tmp}, #8",
+            "b.ne 2f",
+            "mov {sp_tmp}, sp",
+            "msr sp_el1, {sp_tmp}",
+            "mov {tmp}, #0x3C5", // EL1h, AArch64, DAIF masked
+            "msr spsr_el2, {tmp}",
+            "adr {tmp}, 2f",
+            "msr elr_el2, {tmp}",
+            "eret",
+            "2:",
+            tmp = out(reg) _,
+            sp_tmp = out(reg) _,
+        );
+    }
+
+    // FP/SIMD, memory attributes and the exception vectors: the same values the
+    // BSP set before `enable_mmu`, on this PE's own copies.
+    unsafe {
+        core::arch::asm!("msr cpacr_el1, {v}", v = in(reg) (3u64 << 20), options(nomem, nostack));
+        core::arch::asm!("msr mair_el1, {v}", v = in(reg) 0x44FFu64, options(nomem, nostack));
+        let vbar = arch_aarch64::exception::vector_table_addr();
+        core::arch::asm!("msr vbar_el1, {v}", v = in(reg) vbar, options(nomem, nostack));
+    }
+
+    // The translation regime `arch_aarch64::init` built is per-PE, so this AP
+    // needs its own TCR_EL1 before it can walk the shared table. The value
+    // matches that function: 48-bit VA, 4 KiB granule, inner-shareable,
+    // write-back walks, 40-bit physical addresses.
+    let tcr: u64 = 16
+        | (16 << 16)
+        | (1 << 23)
+        | (0b10 << 30)
+        | (0b11 << 12)
+        | (0b11 << 28)
+        | (0b01 << 10)
+        | (0b01 << 8)
+        | (0b01 << 26)
+        | (0b01 << 24)
+        | (4 << 32);
+    unsafe {
+        core::arch::asm!("msr tcr_el1, {v}", v = in(reg) tcr, options(nomem, nostack));
+    }
+
+    // Adopt the BSP's boot page table, then enable the MMU exactly as
+    // `enable_mmu` does: every kernel address the AP touches is identity-mapped
+    // in it, so the switch changes no address. The boot firmware's cache bits in
+    // SCTLR are inherited; only the M bit is added.
+    let pgd = BOOT_PGD.load(core::sync::atomic::Ordering::Acquire);
+    unsafe {
+        core::arch::asm!(
+            "dsb sy",
+            "msr ttbr0_el1, {pgd}",
+            "isb",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            pgd = in(reg) pgd,
+        );
+        core::arch::asm!(
+            "mrs {tmp}, sctlr_el1",
+            "orr {tmp}, {tmp}, #1",
+            "msr sctlr_el1, {tmp}",
+            "dsb sy",
+            "isb",
+            tmp = out(reg) _,
+        );
+    }
+
+    // Point TPIDR_EL1 at this CPU's storage for M5; TPIDR_EL0 stays the user
+    // thread pointer.
+    // SAFETY: `logical` is below MAX_CPUS (the BSP clamped the count), so
+    // `percpu` is non-null.
+    let storage = unsafe { arch_aarch64::cpulocals::percpu(logical as usize) };
+    unsafe {
+        core::arch::asm!("msr tpidr_el1, {v}", v = in(reg) storage as u64, options(nomem, nostack));
+    }
+
+    // Mask interrupts, publish this CPU as ready, then halt. Nothing wakes the
+    // AP in this milestone: no process is assigned to it and the scheduler runs
+    // only on logical CPU 0, so `wfe` (with DAIF masked) parks it until M5
+    // installs a per-CPU wakeup.
+    unsafe {
+        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+    }
+    kernel::smp::ap_mark_ready(logical as u32);
+    loop {
+        // SAFETY: `wfe` waits for an event; with DAIF masked it resumes only
+        // for a debugger or an explicit `sev`.
+        unsafe {
+            core::arch::asm!("wfe", options(nomem, nostack));
+        }
+    }
+}
+
+/// Start the discovered application processors and return how many CPUs are
+/// online, counting the BSP.
+///
+/// `mpidrs[logical]` is each CPU's MPIDR, with index 0 the BSP. Each AP gets a
+/// 64 KiB kernel stack from the frame allocator and a slot in [`AP_CONTEXT`],
+/// then PSCI `CPU_ON` enters [`ap_entry`] on it. A CPU that PSCI refuses, or one
+/// that does not mark itself ready before the bounded spin, is skipped so the
+/// boot continues on the CPUs that did come up.
+#[cfg(not(feature = "integration-tests"))]
+fn start_aps(ncpus: u32, mpidrs: &[u64], method: arch_common::fdt::PsciMethod) -> u32 {
+    /// 16 pages = 64 KiB, matching the BSP's boot stack.
+    const STACK_PAGES: usize = 16;
+    /// A bounded spin, not a timer: the AP marks itself ready after a few dozen
+    /// instructions, so a couple hundred million spins is generous while still
+    /// letting a missing core fail the boot in seconds rather than hang.
+    const READY_TIMEOUT_SPINS: u32 = 200_000_000;
+
+    let mut online = 1u32;
+
+    for cpu in 1..ncpus {
+        let Some(&mpidr) = mpidrs.get(cpu as usize) else {
+            continue;
+        };
+
+        let Some(base) = arch_aarch64::alloc::alloc_phys_contig(STACK_PAGES) else {
+            serial_write("SMP: cpu ");
+            serial_write_u64_dec(cpu as u64);
+            serial_write(" stack unavailable; skipping\n");
+            continue;
+        };
+
+        // SAFETY: `cpu < ncpus <= MAX_CPUS` (the BSP clamps `ncpus`), so the
+        // index is in bounds. The BSP is the only writer here, before the CPU
+        // is powered on; the AP reads the slot with the MMU off at its physical
+        // (identity) address. The stack top is a physical address in the
+        // identity window.
+        unsafe {
+            core::ptr::write(
+                core::ptr::addr_of_mut!(AP_CONTEXT[cpu as usize]),
+                ApContext {
+                    stack_top: base + (STACK_PAGES as u64) * 4096,
+                    logical: cpu as u64,
+                },
+            );
+        }
+        // Publish the context before PSCI can enter the AP.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        let entry = ap_entry as *const () as u64;
+        // SAFETY: `AP_CONTEXT` is a mutable static; taking its address does not
+        // create a reference, and this slot was just written by this CPU.
+        let ctx = unsafe { core::ptr::addr_of!(AP_CONTEXT[cpu as usize]) } as u64;
+        // SAFETY: `entry` is this kernel's own `ap_entry` at its link
+        // (physical) address, and `ctx` points at the static slot just filled;
+        // both sit in the identity window the AP runs in before its MMU is on.
+        let status = unsafe { arch_aarch64::psci::cpu_on(method, mpidr, entry, ctx) };
+        if status != 0 {
+            serial_write("SMP: mpidr ");
+            serial_write_u64_dec(mpidr);
+            serial_write(" did not start (PSCI ");
+            serial_write_u64_dec(status);
+            serial_write("); skipping\n");
+            continue;
+        }
+
+        let mut ready = false;
+        for _ in 0..READY_TIMEOUT_SPINS {
+            if kernel::smp::cpu_is_ready(cpu) {
+                ready = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if ready {
+            online += 1;
+        } else {
+            serial_write("SMP: cpu ");
+            serial_write_u64_dec(cpu as u64);
+            serial_write(" did not come online\n");
+        }
+    }
+
+    online
+}
+
+/// Cap on the boot device tree this kernel will copy. QEMU reports a padded
+/// `totalsize` (a megabyte) but only the structure and strings blocks are
+/// meaningful, and a real tree is a few KiB; a tree that does not fit falls back
+/// to uniprocessor rather than being parsed with a wrong bound.
+#[cfg(not(feature = "integration-tests"))]
+const BOOT_DTB_MAX: usize = 64 * 1024;
+
+#[cfg(not(feature = "integration-tests"))]
+static mut BOOT_DTB: [u8; BOOT_DTB_MAX] = [0; BOOT_DTB_MAX];
+
+/// Copy the boot FDT staged at physical `base` into [`BOOT_DTB`] and return it.
+///
+/// QEMU's aarch64 `virt` stages the tree at physical address 0 and passes that
+/// address in `x0`, but 0 is also the "no DTB" sentinel and cannot begin a Rust
+/// slice, so the tree is copied into a buffer this kernel owns and parsed from
+/// there. The copy also frees the topology from the allocator reusing the frames
+/// the original blob occupies. When the header's padded `totalsize` exceeds the
+/// buffer, the copied header is clamped to the buffer size; the parser only
+/// reads the header, the structure block and the strings block.
+#[cfg(not(feature = "integration-tests"))]
+unsafe fn copy_boot_dtb(base: u64) -> Option<&'static [u8]> {
+    // SAFETY: `base` names the FDT QEMU staged; the header words are readable at
+    // that physical address (0 is a mapped ROM region on QEMU aarch64 virt).
+    let magic = unsafe { u32::from_be(core::ptr::read_unaligned(base as *const u32)) };
+    if magic != 0xD00D_FEED {
+        return None;
+    }
+    // SAFETY: same base, the second header word is `totalsize`.
+    let totalsize =
+        unsafe { u32::from_be(core::ptr::read_unaligned((base + 4) as *const u32)) } as usize;
+    if totalsize < 40 {
+        return None;
+    }
+    let copy = totalsize.min(BOOT_DTB_MAX);
+    // SAFETY: the source is the mapped FDT and the destination is this CPU's
+    // static buffer; boot is single-threaded here and nothing else reads it yet.
+    unsafe {
+        let dst = core::ptr::addr_of_mut!(BOOT_DTB) as *mut u8;
+        core::ptr::copy_nonoverlapping(base as *const u8, dst, copy);
+        if totalsize > BOOT_DTB_MAX {
+            let clamped = (BOOT_DTB_MAX as u32).to_be_bytes();
+            core::ptr::copy_nonoverlapping(clamped.as_ptr(), dst.add(4), 4);
+        }
+        // SAFETY: `dst` points at `copy` initialised bytes in the static buffer,
+        // which outlives every reader for the rest of the boot.
+        let p = core::ptr::addr_of!(BOOT_DTB) as *const u8;
+        Some(core::slice::from_raw_parts(p, copy))
+    }
+}
+
 /// AArch64 kernel main entry.
 ///
 /// # Safety
@@ -64,12 +374,12 @@ unsafe extern "C" {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
-    // QEMU virt may start in EL2. Drop to EL1 if needed, preserving the DTB
-    // pointer (x0) across the drop.
-    let dtb_ptr: u64;
+    // QEMU virt hands the device tree in x0, which is `arg_dtb`. Keep it as a
+    // Rust value across the EL2 drop below, which clobbers x0 and x1.
+    let dtb_ptr: u64 = arg_dtb;
+    // QEMU virt may start in EL2. Drop to EL1 if needed.
     unsafe {
         core::arch::asm!(
-            "mov {dtb}, x0",
             "mrs x0, CurrentEL",
             "cmp x0, #8",       // Check if EL2 (0b1000 = 8)
             "b.ne 1f",
@@ -80,8 +390,7 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
             "msr elr_el2, x1",
             "eret",
             "1:",
-            dtb = out(reg) dtb_ptr,
-            inlateout("x0") arg_dtb => _,
+            out("x0") _,
             out("x1") _,
         );
     }
@@ -106,6 +415,22 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
     let (mem_base, mem_size) = (0x40000000u64, 256 * 1024 * 1024);
     let _ = dtb_ptr;
     let mem_size = mem_size.min(0x8_0000_0000u64.saturating_sub(mem_base));
+
+    // Read the CPU topology and the PSCI method before the allocator and the
+    // process loads can reach the memory the device tree occupies. QEMU's
+    // aarch64 `virt` stages the tree at physical 0 and hands `kmain` that
+    // address, so it is copied into a static buffer first (see `copy_boot_dtb`).
+    // The results are consumed by the SMP bring-up once the MMU is on.
+    #[cfg(not(feature = "integration-tests"))]
+    // SAFETY: `dtb_ptr` is what QEMU handed `kmain`; `copy_boot_dtb` validates
+    // the magic before reading the rest and copies into a kernel-owned buffer.
+    let (boot_cpus, boot_psci) = match unsafe { copy_boot_dtb(dtb_ptr) } {
+        Some(dtb) => (
+            arch_common::fdt::parse_fdt_cpus(dtb),
+            arch_common::fdt::parse_fdt_psci_method(dtb),
+        ),
+        None => (None, None),
+    };
 
     // Page-aligned end-of-kernel: the embedded initramfs/minixfs can be
     // tens of MiB (the root image), so a fixed pad would hand the allocator
@@ -591,6 +916,100 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
             enable_gic();
         }
 
+        // Bring up the other CPUs. Discovery is the device tree's `/cpus` node
+        // and `/psci` method; the start mechanism is PSCI CPU_ON. A missing
+        // piece leaves the system on the BSP rather than waiting for a core that
+        // will never start. The BSP is the CPU `kmain` runs on, which holds
+        // logical id 0.
+        {
+            let raw_mpidr: u64;
+            // SAFETY: MPIDR_EL1 is readable at EL1 and names this CPU.
+            unsafe {
+                core::arch::asm!("mrs {v}, mpidr_el1", v = out(reg) raw_mpidr, options(nomem, nostack));
+            }
+            // Strip the U (bit 31) and MT (bit 24) flags so the value compares
+            // against a device-tree `reg`, which lists only the affinity.
+            const MPIDR_FLAGS: u64 = (1 << 31) | (1 << 24);
+            let bsp_mpidr = raw_mpidr & !MPIDR_FLAGS;
+
+            let mut ncpus: u32 = 1;
+            let mut mpidrs = [0u64; arch_aarch64::cpulocals::MAX_CPUS];
+            mpidrs[0] = bsp_mpidr;
+            let mut method = None;
+
+            match (boot_cpus, boot_psci) {
+                (Some(cpus), Some(psci_method)) => {
+                    let enabled = cpus.cpus[..cpus.count]
+                        .iter()
+                        .filter(|c| c.enabled)
+                        .count();
+                    if enabled < 2 {
+                        serial_write(
+                            "SMP: device tree advertises no additional CPUs; running uniprocessor\n",
+                        );
+                    } else {
+                        let cap = arch_aarch64::cpulocals::MAX_CPUS
+                            .min(kernel::smp::CONFIG_MAX_CPUS);
+                        let mut extras = 0usize;
+                        for cpu in cpus.cpus[..cpus.count].iter() {
+                            if !cpu.enabled || (cpu.hw_id & !MPIDR_FLAGS) == bsp_mpidr {
+                                continue;
+                            }
+                            if 1 + extras >= cap {
+                                break;
+                            }
+                            mpidrs[1 + extras] = cpu.hw_id;
+                            extras += 1;
+                        }
+                        if extras == 0 {
+                            serial_write(
+                                "SMP: device tree lists no startable CPUs; running uniprocessor\n",
+                            );
+                        } else {
+                            ncpus = (1 + extras) as u32;
+                            method = Some(psci_method);
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    serial_write("SMP: device tree has no /psci method; running uniprocessor\n");
+                }
+                (None, _) => {
+                    serial_write("SMP: no usable device tree; running uniprocessor\n");
+                }
+            }
+
+            serial_write("SMP: discovered ");
+            serial_write_u64_dec(ncpus as u64);
+            serial_write(" CPUs\n");
+
+            // SAFETY: called once on the BSP during boot, before any AP runs;
+            // `ncpus` was clamped to MAX_CPUS above.
+            if unsafe { kernel::smp::smp_init_with(ncpus, 0) }.is_err() {
+                serial_write("SMP: init failed; running uniprocessor\n");
+                ncpus = 1;
+                method = None;
+                // SAFETY: same BSP-only, before-AP precondition as above.
+                if unsafe { kernel::smp::smp_init_with(1, 0) }.is_err() {
+                    serial_write("SMP: uniprocessor init failed\n");
+                }
+            }
+
+            let online = match method {
+                Some(m) if ncpus > 1 => start_aps(ncpus, &mpidrs, m),
+                _ => 1,
+            };
+
+            serial_write("SMP: ");
+            serial_write_u64_dec(online as u64);
+            serial_write("/");
+            serial_write_u64_dec(ncpus as u64);
+            serial_write(" CPUs online\n");
+            if online != ncpus {
+                serial_write("SMP: WARNING: not all CPUs came online; continuing on the BSP\n");
+            }
+        }
+
         // Enable the PL011 RX interrupt so piped bursts drain into the
         // ser_input ring promptly (via el1_irq_handler_c) instead of
         // overrunning the RX FIFO between timer ticks.
@@ -740,6 +1159,11 @@ unsafe fn enable_mmu() {
             core::ptr::write_volatile((pud as *mut u64).add(i as usize), (i << 30) | BLOCK_FLAGS);
         }
     }
+
+    // Publish the finished root for the APs; `ap_main` loads it with Acquire.
+    // `pgd` is a page-aligned physical (table) address, which the identity
+    // window also makes a valid virtual address.
+    BOOT_PGD.store(pgd, core::sync::atomic::Ordering::Release);
 
     // Barriers + TLB invalidation + set TTBR0 + enable MMU.
     unsafe {

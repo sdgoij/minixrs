@@ -432,6 +432,170 @@ pub unsafe fn parse_fdt_cpus_ptr(dtb: *const u8) -> Option<FdtCpus> {
     parse_fdt_cpus(blob)
 }
 
+/// The PSCI conduit a device tree asks the kernel to use.
+///
+/// The `/psci` node's `method` property selects it: `hvc` when PSCI is
+/// implemented at EL2 (QEMU virt's default) and `smc` when it is at EL3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsciMethod {
+    /// `method = "hvc"`: call PSCI with `hvc`.
+    Hvc,
+    /// `method = "smc"`: call PSCI with `smc`.
+    Smc,
+}
+
+/// Find the `/psci` node's `method` string.
+///
+/// Returns `None` when there is no `/psci` node, when it has no `method`
+/// property, or when the value is neither `hvc` nor `smc`. Pure: it reads only
+/// the supplied blob, so a malformed tree cannot reach a panic through it.
+pub fn parse_fdt_psci_method(dtb: &[u8]) -> Option<PsciMethod> {
+    if read_be_u32(dtb, 0)? != FDT_MAGIC {
+        return None;
+    }
+    let totalsize = read_be_u32(dtb, 4)? as usize;
+    if totalsize < FDT_HEADER_SIZE || totalsize > dtb.len() {
+        return None;
+    }
+    let blob = &dtb[..totalsize];
+
+    let struct_off = read_be_u32(blob, 8)? as usize;
+    let strings_off = read_be_u32(blob, 12)? as usize;
+    let size_dt_strings = read_be_u32(blob, 32)? as usize;
+    let size_dt_struct = read_be_u32(blob, 36)? as usize;
+
+    let struct_end = struct_off.checked_add(size_dt_struct)?;
+    if struct_end > totalsize {
+        return None;
+    }
+    let strings_end = strings_off
+        .checked_add(size_dt_strings)
+        .map_or(totalsize, |e| e.min(totalsize));
+
+    // `/psci` is a direct child of the root, so its node sits at depth 1. Only
+    // its own `method` property counts; a same-named property on a nested child
+    // is one level deeper and is skipped.
+    let mut depth: isize = -1;
+    let mut in_psci = false;
+    let mut psci_depth = 0isize;
+
+    let mut pos = struct_off;
+    while pos + 4 <= struct_end {
+        let token = match read_be_u32(blob, pos) {
+            Some(t) => t,
+            None => break,
+        };
+        pos += 4;
+
+        match token {
+            FDT_BEGIN_NODE => {
+                depth += 1;
+                let name_start = pos;
+                let mut name_end = pos;
+                while name_end < struct_end && blob[name_end] != 0 {
+                    name_end += 1;
+                }
+                // A name with no NUL before the block ends is malformed; stop
+                // rather than reading past the block.
+                if name_end >= struct_end {
+                    break;
+                }
+                let name = &blob[name_start..name_end];
+                pos = (name_end + 1 + 3) & !3;
+
+                if !in_psci && depth == 1 && name == &b"psci"[..] {
+                    in_psci = true;
+                    psci_depth = depth;
+                }
+            }
+            FDT_END_NODE => {
+                if in_psci && depth == psci_depth {
+                    in_psci = false;
+                }
+                depth -= 1;
+                if depth < 0 {
+                    break;
+                }
+            }
+            FDT_PROP => {
+                if pos + 8 > struct_end {
+                    break;
+                }
+                let prop_len = match read_be_u32(blob, pos) {
+                    Some(v) => v as usize,
+                    None => break,
+                };
+                let name_off = match read_be_u32(blob, pos + 4) {
+                    Some(v) => v as usize,
+                    None => break,
+                };
+                let prop_data = pos + 8;
+                let prop_end = match prop_data.checked_add(prop_len) {
+                    Some(e) => e,
+                    None => break,
+                };
+                let next = match prop_end.checked_add(3) {
+                    Some(e) => e & !3,
+                    None => break,
+                };
+                if prop_end > struct_end || next > struct_end {
+                    break;
+                }
+                let value = &blob[prop_data..prop_end];
+                let pname = prop_name(blob, strings_off, strings_end, name_off).unwrap_or(&[]);
+
+                if in_psci && depth == psci_depth && pname == &b"method"[..] {
+                    // The value is a NUL-terminated string; drop the
+                    // terminator before comparing.
+                    let mut s = value;
+                    while s.last() == Some(&0) {
+                        s = &s[..s.len() - 1];
+                    }
+                    return match s {
+                        b"hvc" => Some(PsciMethod::Hvc),
+                        b"smc" => Some(PsciMethod::Smc),
+                        _ => None,
+                    };
+                }
+
+                pos = next;
+            }
+            FDT_NOP => {}
+            FDT_END => break,
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Parse the `/psci` method from an FDT blob reached through a raw boot
+/// pointer.
+///
+/// # Safety
+///
+/// `dtb` must point to a readable, well-formed FDT blob: its header must be
+/// readable, and the blob's own `totalsize` bytes must all be readable.
+pub unsafe fn parse_fdt_psci_method_ptr(dtb: *const u8) -> Option<PsciMethod> {
+    if dtb.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees the header (at least 8 bytes) is readable.
+    let magic = u32::from_be(unsafe { core::ptr::read_unaligned(dtb as *const u32) });
+    if magic != FDT_MAGIC {
+        return None;
+    }
+    // SAFETY: same as above; `totalsize` lives at offset 4 of the header.
+    let totalsize =
+        u32::from_be(unsafe { core::ptr::read_unaligned(dtb.add(4) as *const u32) }) as usize;
+    if totalsize < FDT_HEADER_SIZE {
+        return None;
+    }
+    // SAFETY: the caller guarantees `dtb..dtb + totalsize` is readable.
+    let blob = unsafe { core::slice::from_raw_parts(dtb, totalsize) };
+    parse_fdt_psci_method(blob)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +842,56 @@ mod tests {
         let cpus = unsafe { parse_fdt_cpus_ptr(dtb.as_ptr()) }.expect("valid dtb");
         assert_eq!(cpus.count, 1, "got {cpus:?}");
         assert_eq!(cpus.cpus[0].hw_id, 7);
+    }
+
+    #[test]
+    fn parses_psci_method_hvc() {
+        let mut b = Dtb::default();
+        b.begin("");
+        b.begin("psci");
+        b.prop("method", b"hvc\0");
+        b.end();
+        b.end();
+        let dtb = b.finish();
+
+        assert_eq!(parse_fdt_psci_method(&dtb), Some(PsciMethod::Hvc));
+    }
+
+    #[test]
+    fn parses_psci_method_smc() {
+        let mut b = Dtb::default();
+        b.begin("");
+        b.begin("psci");
+        b.prop("method", b"smc\0");
+        b.end();
+        b.end();
+        let dtb = b.finish();
+
+        assert_eq!(parse_fdt_psci_method(&dtb), Some(PsciMethod::Smc));
+    }
+
+    #[test]
+    fn tree_without_psci_node_has_no_method() {
+        let mut b = Dtb::default();
+        b.begin("");
+        b.begin("cpus");
+        b.end();
+        b.end();
+        let dtb = b.finish();
+
+        assert_eq!(parse_fdt_psci_method(&dtb), None);
+    }
+
+    #[test]
+    fn unrecognised_psci_method_is_none() {
+        // A `method` value other than `hvc`/`smc` is unrecognised.
+        let mut c = Dtb::default();
+        c.begin("");
+        c.begin("psci");
+        c.prop("method", b"qemu\0");
+        c.end();
+        c.end();
+        let dtb = c.finish();
+        assert_eq!(parse_fdt_psci_method(&dtb), None);
     }
 }

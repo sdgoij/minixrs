@@ -54,7 +54,7 @@ the workspace gate after each wave.
 | SMP-015 | M3 | riscv DTB CPU enumeration | `crates/arch-common/src/fdt.rs`, `crates/arch-riscv64/src/hal.rs` | SMP-007 | done |
 | SMP-016 | M3 | riscv SBI HSM/IPI, AP entry, per-hart init | `crates/arch-riscv64/src/sbi.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-015 | done |
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | queued |
-| SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-007 | queued |
+| SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/kernel-boot/src/aarch64.rs`, `crates/arch-aarch64/src/exception.rs` | SMP-018 | queued |
 | SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
@@ -237,6 +237,43 @@ scratch register that would clobber a syscall argument.
   the SMP gates and the riscv gates up to the known-red fixture. SMP-017 (PLIC
   per-hart contexts and IPI dispatch) stays queued with M5, when APs run the
   scheduler; M4 (aarch64) is next.
+- 2026-12-08: SMP-018 reported green. aarch64 APs come online under `-smp 2`.
+  `arch-common/src/fdt.rs` gained `PsciMethod` and `parse_fdt_psci_method` (plus
+  a pointer wrapper), walking `/psci` for a `method` of `hvc` or `smc`, with four
+  host tests. `arch-aarch64/src/psci.rs` adds `PSCI_CPU_ON_64` and `cpu_on`,
+  issuing `hvc #0` or `smc #0` with the PSCI register contract. `kernel-boot/src/
+  aarch64.rs` gained `BOOT_PGD` (published by `enable_mmu`), an `ApContext` table,
+  a naked `ap_entry` that installs the AP stack before any Rust call, `ap_main`
+  (defensive EL2 drop, `cpacr_el1`/`mair_el1`/`vbar_el1`/`tcr_el1`, `ttbr0_el1 =
+  BOOT_PGD`, `sctlr_el1.M`, `tpidr_el1`, then DAIF-masked `ap_mark_ready` and
+  `wfe`), and `start_aps` (a 64 KiB frame-allocator stack per AP, PSCI `CPU_ON`,
+  a bounded ready spin). The BSP reads `MPIDR_EL1`, strips the U/MT flags, gives
+  logical 0 to itself, assigns the remaining enabled `hw_id`s, clamps to
+  `MAX_CPUS`, calls `smp_init_with(ncpus, 0)`, and prints the discovered/online
+  lines. A platform fact the DTB path had to absorb: QEMU 11 `virt` stages the
+  aarch64 device tree at physical address 0 and passes `x0 = 0`, which is also
+  the "no DTB" sentinel and is not a valid slice base, so the boot copies the
+  blob (header-clamped to 64 KiB) into a static before parsing it; the copy also
+  happens before the allocator can reuse the frames it occupies. The `smp` gate
+  now runs on `ALL` arches and `ARCH_GATES` gained `("smp", "aarch64")`.
+  Validation: `gate smp --arch aarch64` prints `SMP: discovered 2 CPUs`,
+  `SMP: 2/2 CPUs online` and `ALL TESTS PASSED` and reports `smp: both CPUs came
+  online and the boot suite passed (aarch64)`; `gate boot --arch aarch64` (UP)
+  passes; `gate smp --arch x86` and `--arch riscv64` still pass; `cargo test
+  --workspace` all ok (arch-common 93, kernel 436, xtask 221), workspace clippy
+  clean, and `just check` green. The AP halts with DAIF masked and does not run
+  the scheduler, so `cpulocals::current_cpu_index()` stays 0; a scheduler-visible
+  per-CPU identity is M5. SMP-019 (per-core GICv2, SGI IPI) stays queued.
+- 2026-12-08: supervisor validation of M4. All three `smp` gates pass (`x86`,
+  `riscv64`, `aarch64`). The full aarch64 gate list passes (qemu, boot, fork,
+  waitid, writeback, winprobe, procfs, burst, ttytimeout, pipeblock, threads,
+  coreutils-wedge, coreutils-minix, fileread, c-direct), as do the
+  layout-sensitive x86 `fileread` and `coreutils-minix` gates and the riscv
+  `fileread`, `qemu` and `boot` gates. `gate-arches` still stops at the
+  pre-existing riscv `coreutils-minix` failure (KNOWN_ISSUES items 79 and 84),
+  which is unchanged by this milestone; every gate before it passes, including
+  the riscv `smp` gate. M4 is committed. M5 (SCHED `pick_cpu`, RS CPU hints,
+  `sysconf`, procfs, and the per-CPU identity the APs will need) is next.
 
 ## SMP-014 design note
 

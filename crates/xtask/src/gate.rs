@@ -1213,7 +1213,7 @@ fn table() -> Vec<Gate> {
         g_cpus(
             2,
             "smp",
-            X86_RISCV,
+            ALL,
             Seconds::Fixed(120),
             EMBEDDED_256,
             Action::Suite {
@@ -1337,6 +1337,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("c-direct", "riscv64"),
     ("qemu", "aarch64"),
     ("boot", "aarch64"),
+    ("smp", "aarch64"),
     ("fork", "aarch64"),
     ("waitid", "aarch64"),
     ("writeback", "aarch64"),
@@ -2281,8 +2282,8 @@ mod tests {
     fn the_smp_gate_asks_qemu_for_two_cpus() {
         let gate = find("smp").expect("the smp gate exists");
         assert_eq!(gate.cpus, 2);
-        assert!(gate.arches.contains(&"riscv64"));
-        for name in ["x86", "riscv64"] {
+        assert!(gate.arches.contains(&"aarch64"));
+        for name in ["x86", "riscv64", "aarch64"] {
             let arch = arch::resolve(name).unwrap();
             let words = command_words(&suite_command(
                 Path::new("root"),

@@ -24,6 +24,8 @@ pub mod frame;
 pub mod hal;
 pub mod mcontext;
 pub mod param;
+#[cfg(target_arch = "aarch64")]
+pub mod psci;
 pub mod psl;
 pub mod pte;
 #[cfg(target_arch = "aarch64")]
