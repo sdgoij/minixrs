@@ -57,9 +57,11 @@ pub unsafe extern "C" fn ap_entry() -> ! {
 /// Per-CPU initialisation an application processor runs before it idles.
 ///
 /// Loads this CPU's GDT/TSS/IST stacks and GS base, points its syscall MSRs at
-/// the shared entry, brings up its local APIC for IPIs with the timer masked
-/// (APs do not drive the clock in this milestone), then publishes readiness to
-/// the generic core and the BSP mailbox and enters the scheduler loop.
+/// the shared entry, brings up its local APIC for IPIs and, when the BSP
+/// calibrated it, starts a periodic local timer so this CPU drives its own clock
+/// and preempts a CPU-bound process just like the BSP. Then it publishes
+/// readiness to the generic core and the BSP mailbox and enters the scheduler
+/// loop.
 #[cfg(all(target_os = "minix", target_arch = "x86_64"))]
 extern "C" fn ap_main(cpu: u64) -> ! {
     // SAFETY: the trampoline has entered long mode with a valid stack and the
@@ -73,9 +75,19 @@ extern "C" fn ap_main(cpu: u64) -> ! {
         arch_x86_64::arch_syscall::setup_syscall_msrs(entry);
 
         // Bring this CPU's LAPIC up for IPIs (the BSP already chose the mode)
-        // and mask its timer: only the BSP drives the clock.
+        // and, when the BSP calibrated it, start a periodic local timer on the
+        // shared count so this CPU preempts a CPU-bound process just like the
+        // BSP. A zero count (calibration failed) leaves the timer masked, so a
+        // failed calibration degrades to APs not driving the clock.
         arch_x86_64::apic::setup_svr();
-        arch_x86_64::apic::stop_lapic_timer();
+        let count = arch_x86_64::apic::lapic_periodic_count();
+        if count != 0 {
+            arch_x86_64::apic::start_lapic_timer(
+                arch_x86_64::interrupt::VECTOR_TIMER,
+                count,
+                true,
+            );
+        }
     }
 
     kernel::smp::ap_mark_ready(cpu as u32);
@@ -87,8 +99,9 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     // placement policy or a cross-CPU wakeup) is restored here; with no work the
     // queue is empty and the CPU halts with its idle flag set so another CPU can
     // see it has nothing to do. Interrupts are on while halted so a schedule IPI
-    // (vector 0xF1) wakes this CPU; device IRQs stay routed to the BSP and this
-    // CPU's LAPIC timer is masked.
+    // (vector 0xF1) wakes this CPU; device IRQs stay routed to the BSP, but this
+    // CPU's LAPIC timer fires so a CPU-bound process running here is preempted
+    // at the same rate as on the BSP.
     //
     // The BKL is held while picking and released around the halt. `restore`
     // releases the whole depth itself and never returns, so the loop does not run

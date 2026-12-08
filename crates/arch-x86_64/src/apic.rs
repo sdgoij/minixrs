@@ -11,7 +11,7 @@
 
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::asm;
 
@@ -85,6 +85,9 @@ static APIC_BASE: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 static APIC_MODE: ApicModeCell = ApicModeCell::new(ApicMode::PicOnly);
 static APIC_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Periodic count for the LAPIC timer, calibrated once on the BSP and shared
+/// with every AP so they all program the same period.
+static LAPIC_PERIODIC_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Translate an APIC register offset to its x2APIC MSR address.
 ///
@@ -930,6 +933,21 @@ pub fn lvt_timer_value(vector: u8, periodic: bool, masked: bool) -> u32 {
     value
 }
 
+/// Store the periodic LAPIC count calibrated on the BSP.
+///
+/// A value of 0 means calibration failed; dependents treat it as "do not arm a
+/// local timer". Release ordering pairs with [`lapic_periodic_count`] so an AP
+/// observes the count before it programs its timer.
+pub fn set_lapic_periodic_count(n: u32) {
+    LAPIC_PERIODIC_COUNT.store(n, Ordering::Release);
+}
+
+/// The calibrated periodic LAPIC count, or 0 if calibration has not run or
+/// failed.
+pub fn lapic_periodic_count() -> u32 {
+    LAPIC_PERIODIC_COUNT.load(Ordering::Acquire)
+}
+
 /// Program and start the local APIC timer with the divide-by-16 prescaler.
 ///
 /// # Safety
@@ -1546,8 +1564,15 @@ pub unsafe extern "C" fn timer_isr_c_handler() {
         if let Some(handler) = *ptr {
             handler();
         }
-        // Send EOI to the APIC (or PIC fallback).
-        eoi();
+        // Acknowledge on this CPU. The BSP's timer is the PIT/8259 line, so it
+        // needs the PIC EOI that `eoi` sends; an AP's tick is its own LAPIC
+        // timer, so it must write the LAPIC EOI (an AP has no PIC line in
+        // service).
+        if apic_is_bsp() {
+            eoi();
+        } else {
+            eoi_lapic();
+        }
     }
 }
 

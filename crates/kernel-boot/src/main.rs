@@ -388,11 +388,14 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                     arch_x86_64::cpulocals::get_cpulocal_proc_ptr() as *mut kernel::proc::Proc
                 );
                 kernel::clock::timer_int_handler();
-                // Drain the UART on every tick (matching AArch64's
+                // Drain the UART on every BSP tick (matching AArch64's
                 // el1_irq_handler_c, which polls the UART on every IRQ) so
                 // piped bursts are captured even when the shell is busy and
-                // no serial IRQ is pending.
-                drain_uart_input();
+                // no serial IRQ is pending. Only the BSP owns the console
+                // consumer: an AP tick draining the same FIFO would race it.
+                if arch_x86_64::apic::apic_is_bsp() {
+                    drain_uart_input();
+                }
             }
         }
         arch_x86_64::apic::set_timer_isr_handler(timer_callback);
@@ -673,6 +676,23 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 kernel::smp::set_hw_id(cpu, addr);
             }
 
+            // Calibrate the LAPIC timer once on the BSP against PIT channel 2 and
+            // share the periodic count so every AP programs the same period. The
+            // LAPIC is enabled for IPI delivery and the PIT is initialised, so the
+            // reference interval completes here. A zero count means calibration
+            // failed: the APs then keep their timer masked instead of arming a bad
+            // one, so a failed calibration degrades to today's behavior rather
+            // than breaking the boot.
+            let lapic_count = unsafe { arch_x86_64::apic::calibrate_lapic_timer(100) };
+            arch_x86_64::apic::set_lapic_periodic_count(lapic_count);
+            if lapic_count != 0 {
+                serial_write("SMP: lapic timer ");
+                serial_write_u64_dec(lapic_count as u64);
+                serial_write("\n");
+            } else {
+                serial_write("SMP: lapic calibration failed; AP timers disabled\n");
+            }
+
             let online = kernel_boot::ap_trampoline::start_aps(ncpus, &hw_ids);
 
             serial_write("SMP: ");
@@ -752,6 +772,69 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 serial_write_u64_dec(tlb_acked as u64);
                 serial_write("/");
                 serial_write_u64_dec(tlb_sent as u64);
+                serial_write("\n");
+            }
+
+            // Self-check that each ready AP took a local timer tick. Every AP
+            // armed its own periodic LAPIC timer at the shared calibration count
+            // before it marked itself ready, so a tick must reach the same IDT
+            // vector 0x20 that preempts a user process on that CPU. Poll with the
+            // BKL free: the AP's timer ISR takes the BKL, so holding it here would
+            // starve the tick being waited for. A CPU whose count never advances is
+            // reported with the value it reached.
+            let mut timer_mask = 0u32;
+            let mut timer_sent = 0u32;
+            let mut timer_before = [0u32; 32];
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                timer_mask |= 1u32 << cpu;
+                timer_before[cpu as usize] = kernel::smp::smp_timer_ticks(cpu);
+                timer_sent += 1;
+            }
+            if timer_sent != 0 {
+                // Bounded so a CPU whose timer never fires fails the check instead
+                // of hanging the boot. At 100 Hz a tick lands well inside this
+                // budget.
+                const TIMER_SPIN_LIMIT: u32 = 10_000_000;
+                let mut spins = 0u32;
+                loop {
+                    let mut advanced = 0u32;
+                    for cpu in 1..ncpus {
+                        if timer_mask & (1u32 << cpu) == 0 {
+                            continue;
+                        }
+                        if kernel::smp::smp_timer_ticks(cpu) != timer_before[cpu as usize] {
+                            advanced += 1;
+                        }
+                    }
+                    if advanced == timer_sent || spins >= TIMER_SPIN_LIMIT {
+                        break;
+                    }
+                    spins += 1;
+                    core::hint::spin_loop();
+                }
+                let mut ticked = 0u32;
+                for cpu in 1..ncpus {
+                    if timer_mask & (1u32 << cpu) == 0 {
+                        continue;
+                    }
+                    let now = kernel::smp::smp_timer_ticks(cpu);
+                    if now != timer_before[cpu as usize] {
+                        ticked += 1;
+                    } else {
+                        serial_write("SMP: cpu ");
+                        serial_write_u64_dec(cpu as u64);
+                        serial_write(" took no timer tick (");
+                        serial_write_u64_dec(now as u64);
+                        serial_write(")\n");
+                    }
+                }
+                serial_write("SMP: AP timer ");
+                serial_write_u64_dec(ticked as u64);
+                serial_write("/");
+                serial_write_u64_dec(timer_sent as u64);
                 serial_write("\n");
             }
         }

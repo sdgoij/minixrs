@@ -65,7 +65,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-030 | M5 | riscv64 AP local timer: each AP arms its own per-hart `stimecmp`; a per-CPU tick counter and a boot self-check prove the tick | `crates/arch-riscv64/src/clint.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/clock.rs`, `crates/xtask/src/gate.rs` | SMP-021 | done |
 | SMP-031 | M5 | aarch64 AP local timer: each AP arms its own CNTP and enables PPI 30 in its own distributor bank; the tick reaches the same IRQ handler | `crates/arch-aarch64/src/timer.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-030 | done |
-| SMP-032 | M5 | x86_64 AP timer: calibrate the LAPIC against the PIT, start it on every CPU, mask the PIT once live | x86_64 arch and boot files | SMP-030 | queued |
+| SMP-032 | M5 | x86_64 AP timer: calibrate the LAPIC against the PIT on the BSP, start a periodic LAPIC timer on every AP; the BSP keeps the PIT and PIC EOI | `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-030 | done |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | done |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
@@ -580,6 +580,20 @@ depth-one BKL caller.
   `smp-timer` gate now covers aarch64 as well as riscv64. The idle-stop
   optimization is still deferred: the timer stays armed so the boot check can
   observe a tick. x86_64's LAPIC timer is SMP-032.
+- 2026-12-08: SMP-032 done. x86_64 APs now drive their own local timer instead of
+  leaving it masked. The BSP stays on the PIT (IRQ0 through the 8259 PIC) and
+  keeps the PIC EOI; the LAPIC timer is calibrated once on the BSP against PIT
+  channel 2, the periodic count is stored in `apic::LAPIC_PERIODIC_COUNT`, and
+  every AP programs the same periodic count in `ap_main` after `setup_svr`. The
+  timer ISR now acknowledges per CPU (`eoi` on the BSP, `eoi_lapic` on an AP),
+  since an AP tick is a LAPIC interrupt with no PIC line in service, and the
+  timer callback drains the UART only on the BSP so an AP tick cannot race the
+  console consumer. A boot self-check polls every ready AP's `smp_timer_ticks` at
+  BKL depth zero and prints `SMP: AP timer 1/1`; the `smp-timer` gate now covers
+  x86 as well as riscv64 and aarch64. A failed calibration (count 0) disables AP
+  timers rather than arming a bad one, so it degrades to leaving them masked
+  instead of breaking the boot. The idle-stop optimization remains deferred on
+  all three arches.
 
 ## SMP-014 design note
 
