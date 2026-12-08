@@ -142,14 +142,36 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
         core::arch::asm!("csrs sstatus, 2", options(nomem, nostack)); // SIE
     }
 
-    // No process is assigned to this hart, so idling is all it can do. `wfi`
-    // returns on the SBI software interrupt and the trap handler credits it;
-    // nothing else is armed here.
+    // Run the scheduler loop, the same shape as x86's and aarch64's `ap_main`:
+    // hold the BKL while picking, and enter whatever is queued on this CPU or
+    // stolen from the BSP with `switch_to_user`, which releases the whole lock
+    // depth and never returns. Once a process runs, its own post-syscall and
+    // fault exits pick the next one. Idle with the BKL released and SIE on, so
+    // the SBI software interrupt (this hart's only wakeup) can fire;
+    // `bkl_release_all` restores the SIE=1 this hart set above.
+    unsafe {
+        kernel::hal::bkl_enter();
+    }
     loop {
-        // SAFETY: `wfi` waits for an enabled interrupt; with SIE set it resumes
-        // on the SBI software interrupt and re-enters the handler.
-        unsafe {
-            core::arch::asm!("wfi", options(nomem, nostack));
+        match unsafe { kernel::sched::pick_next_or_steal() } {
+            Some(next) => unsafe {
+                arch_riscv64::cpulocals::set_current_proc(next as u64);
+                kernel::fpu::restore(next);
+                arch_riscv64::switch::switch_to_user(next as *const u8)
+            },
+            None => {
+                let me = unsafe { kernel::smp::cpu_id() };
+                unsafe {
+                    kernel::hal::sched_set_cpu_idle(me, true);
+                    kernel::hal::bkl_release_all();
+                    // SIE is on here (this hart enabled it above and
+                    // `bkl_release_all` restores that state), so `wfi` sleeps
+                    // until the SBI software interrupt wakes it.
+                    core::arch::asm!("wfi", options(nomem, nostack));
+                    kernel::hal::bkl_enter();
+                    kernel::hal::sched_set_cpu_idle(me, false);
+                }
+            }
         }
     }
 }
@@ -585,9 +607,23 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
                     // that self-wakeup makes PM spin on GETKSIG notifications
                     // while real IPC messages (e.g. VFS_PM_FORK_REPLY) sit
                     // undelivered, livelocking the system.
+                    let me = unsafe { kernel::smp::cpu_id() };
                     loop {
-                        arch_riscv64::hal::cpu_idle();
-                        if let Some(next_proc) = unsafe { kernel::sched::pick_proc() } {
+                        // Drop the BKL while sleeping so another CPU can enter
+                        // the kernel, then reacquire it before resuming kernel
+                        // work. Publish this CPU as idle before releasing the
+                        // lock, so a cross-CPU enqueue can wake it with a
+                        // schedule IPI; after the wake, look for locally queued
+                        // work and then steal (pick_next_or_steal) before
+                        // sleeping again.
+                        unsafe {
+                            kernel::hal::sched_set_cpu_idle(me, true);
+                            kernel::hal::bkl_release_all();
+                            arch_riscv64::hal::cpu_idle();
+                            kernel::hal::bkl_enter();
+                            kernel::hal::sched_set_cpu_idle(me, false);
+                        }
+                        if let Some(next_proc) = unsafe { kernel::sched::pick_next_or_steal() } {
                             unsafe {
                                 let mf = (*next_proc)
                                     .p_misc_flags
@@ -1028,6 +1064,17 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
         // instead of whatever the kernel's own last use of the FP unit left behind.
         unsafe {
             kernel::fpu::restore(next_proc);
+            // Publish the BSP's current process before entering it: `steal_proc`
+            // on an AP skips whoever is running here, and `enqueue`'s preemption
+            // check needs a current.
+            arch_riscv64::cpulocals::set_current_proc(next_proc as u64);
+            // The boot layout is fixed until now; from here user processes may be
+            // balanced across CPUs. The boot and kernel suites assert a
+            // deterministic single-CPU userspace (and their marker is written
+            // from the BSP while an AP could be printing), so placement stays off
+            // in those builds; the `smp-exec` gate covers it in the real image.
+            #[cfg(not(any(feature = "boot-test", feature = "integration-tests")))]
+            kernel::sched::enable_placement();
         }
 
         serial_write("  switching to userspace...\n");

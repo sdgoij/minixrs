@@ -68,9 +68,9 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
 | SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/switch.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | done |
 | SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-026a | done |
-| SMP-027 | M5 | Per-CPU idle flags and the AP schedule loop (x86 done; aarch64/riscv queued) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | in progress |
+| SMP-027 | M5 | Per-CPU idle flags and the AP schedule loop (all three arches) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | done |
 | SMP-028a | M5 | Real `smp_schedule` send path and per-arch `arch_send_smp_schedule_ipi` | `crates/kernel/src/smp.rs`, arch HALs, boot SMP sections | SMP-026b | done |
-| SMP-028b | M5 | Placement policy and cross-CPU wakeups (x86 pull-steal done; aarch64/riscv queued) | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | in progress |
+| SMP-028b | M5 | Placement policy and cross-CPU wakeups (all three arches, pull-steal) | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | done |
 | SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/smp-exec.tsv`, `crates/userland/src/bin/smptest.rs`, `crates/boot-image/src/manifest.rs` | SMP-028 | done |
 
 ## Wave 1 acceptance
@@ -461,8 +461,10 @@ across `bkl_release_all` and the `eret`. The AP loop, boot-jump
 `set_current_proc`/`enable_placement`, and the all-blocked idle loop follow the
 x86 shape. `smp-exec` on aarch64 now passes and a trace confirmed an AP ran a
 runtime process (`ep=32790`) through to the shared counter; the shipped aarch64
-`image` gate also passes. riscv64 still runs both children on the BSP and needs
-the same port.
+`image` gate also passes. riscv64 then got the same port: `switch_to_user`
+releases the BKL and masks SIE across the `satp`/`sret` window, and its AP loop,
+boot jump and all-blocked path follow the same shape. A trace on riscv64 also
+showed an AP running `ep=32790` before the shared counter reached its value.
 
 ## SMP-014 design note
 

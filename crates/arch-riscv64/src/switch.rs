@@ -26,7 +26,24 @@ pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
     // this hart from sp because we have not switched stacks yet.
     let stack_top = crate::cpulocals::kernel_stack_top();
     unsafe {
+        // Release the BKL for the process being resumed before the satp/sret
+        // sequence. On the BSP boot jump the lock was never taken (depth 0), so
+        // this is a no-op; an AP enters through its scheduler loop holding one
+        // level and this abandons it before the sret to U-mode, where no kernel
+        // frame is left to release it. `bkl_release_all` brackets itself with
+        // `irq_save`/`irq_restore`, so it leaves SIE as it found it (enabled on
+        // the AP loop path), which is why SIE is masked explicitly below before
+        // the satp switch.
+        crate::hal::bkl_release_all();
         core::arch::asm!(
+        // Mask SIE for the satp switch, the sscratch write and the GPR loads: an
+        // interrupt in that window would run on the still-building user mapping.
+        // The final `csrw sstatus, t0; sret` reloads the user's sstatus (SIE
+        // clear or set as the process left it) atomically, so the process
+        // resumes with its own interrupt state and no interruptible window is
+        // left between the satp switch and the sret.
+        "csrci   sstatus, 2",
+
         // Save proc_ptr in t6 (t6 is skipped in GPR loads below, so it persists).
         "mv      t6, a0",
 
