@@ -1,13 +1,14 @@
-//! SMP (Symmetric Multi-Processing) support — adapted from
+//! SMP (Symmetric Multi-Processing) support, adapted from
 //! `minix/kernel/smp.c` and `minix/kernel/smp.h`
 //!
-//! Manages per-CPU state, inter-processor interrupts (IPIs), and the
-//! Big Kernel Lock (BKL) synchronization protocol.
+//! Manages per-CPU storage (logical and hardware id, readiness), the recursive
+//! Big Kernel Lock (BKL), schedule and TLB-shootdown IPIs, and the AP
+//! boot/ready handshake.
 //!
-//! **Current status:** single-CPU only (CONFIG_SMP = false). All BKL
-//! operations are no-ops. Multi-CPU bring-up is planned for a later phase.
+//! Per-CPU storage, the recursive BKL, the schedule and TLB IPIs, and AP
+//! scheduling are implemented on x86_64, aarch64 and riscv64. The wasm and sim
+//! ports are single-CPU.
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::hal::hlt;
@@ -26,18 +27,6 @@ const CPU_IS_READY: u32 = 1;
 /// CPU is currently booting.
 #[allow(dead_code)]
 const CPU_IS_BOOTING: u32 = 2;
-
-// Sched IPI task flags
-
-/// Stop the target process.
-const SCHED_IPI_STOP_PROC: u32 = 1;
-
-/// Inhibit the target process from VM operations.
-const SCHED_IPI_VM_INHIBIT: u32 = 2;
-
-/// Save the context of the target process.
-#[allow(dead_code)]
-const SCHED_IPI_SAVE_CTX: u32 = 4;
 
 // Per-CPU information
 
@@ -120,39 +109,6 @@ pub const IPI_SCHED: u32 = 1;
 pub const IPI_TLB: u32 = 2;
 
 static IPI_PENDING: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
-
-// Sched IPI data (per-target-CPU, synchronised via BKL)
-
-/// Per-CPU sched-IPI payload.
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-struct SchedIpiData {
-    /// Flags: SCHED_IPI_STOP_PROC | SCHED_IPI_VM_INHIBIT | SCHED_IPI_SAVE_CTX.
-    flags: u32,
-    /// Opaque payload (cast to `*mut Proc`).
-    data: u32,
-}
-
-const SCHED_IPI_DATA_INIT: SchedIpiData = SchedIpiData { flags: 0, data: 0 };
-
-struct SchedIpiDataCell(UnsafeCell<[SchedIpiData; CONFIG_MAX_CPUS]>);
-unsafe impl Sync for SchedIpiDataCell {}
-impl SchedIpiDataCell {
-    const fn new(val: [SchedIpiData; CONFIG_MAX_CPUS]) -> Self {
-        Self(UnsafeCell::new(val))
-    }
-    fn get(&self) -> *mut [SchedIpiData; CONFIG_MAX_CPUS] {
-        self.0.get()
-    }
-}
-
-/// Pending sched-IPI requests, one slot per target CPU.
-///
-/// # Safety
-///
-/// Accessed only while holding the BKL.
-static SCHED_IPI_DATA: SchedIpiDataCell =
-    SchedIpiDataCell::new([SCHED_IPI_DATA_INIT; CONFIG_MAX_CPUS]);
 
 /// Number of APs that have finished booting.
 ///
@@ -564,16 +520,6 @@ pub unsafe fn smp_init_with(ncpus: u32, bsp: u32) -> Result<u32, SmpError> {
 
 // IPI handlers
 
-/// Halt handler — stop the current CPU.
-///
-/// Invoked when another CPU sends a halt IPI (e.g., during shutdown).
-pub fn smp_ipi_halt_handler() {
-    // TODO: ipi_ack(), stop_local_timer(), arch_smp_halt_cpu()
-    // These are arch-specific and will be implemented when the APIC
-    // interrupt subsystem is ready.
-    todo!("smp_ipi_halt_handler: arch-specific halt IPI sequence; see porting tracker");
-}
-
 /// Send a schedule IPI to another CPU.
 ///
 /// The caller holds the BKL (or has otherwise established the ordering that
@@ -597,44 +543,13 @@ pub unsafe fn smp_schedule(cpu: u32) {
     }
 }
 
-/// Handle a schedule IPI's payload on the receiving CPU.
-///
-/// Reads the pending flags and data for the current CPU and applies
-/// them to the target process.
-///
-/// # Safety
-///
-/// Must be called with interrupts disabled, holding the BKL.
-pub unsafe fn smp_sched_handler() {
-    let cpu = unsafe { cpu_id() as usize };
-    let flgs = unsafe { (*SCHED_IPI_DATA.get())[cpu].flags };
-    if flgs != 0 {
-        let p = unsafe { (*SCHED_IPI_DATA.get())[cpu].data } as *mut Proc;
-        if flgs & SCHED_IPI_STOP_PROC != 0 {
-            unsafe {
-                (*p).p_rts_flags
-                    .fetch_or(RtsFlags::PROC_STOP.bits(), Ordering::Relaxed);
-            }
-        }
-        if flgs & SCHED_IPI_VM_INHIBIT != 0 {
-            unsafe {
-                (*p).p_rts_flags
-                    .fetch_or(RtsFlags::VMINHIBIT.bits(), Ordering::Relaxed);
-            }
-        }
-        unsafe {
-            (*SCHED_IPI_DATA.get())[cpu].flags = 0;
-        }
-    }
-}
-
 /// Acknowledge a schedule IPI and mark the current process as preempted.
 ///
 /// # Safety
 ///
 /// Must be called on the receiving CPU with interrupts disabled.
 pub unsafe fn smp_ipi_sched_handler() {
-    // TODO: ipi_ack() — acknowledge the IPI at the APIC level.
+    // TODO: ipi_ack(), acknowledge the IPI at the APIC level.
 
     let curr = crate::hal::smp_proc_ptr() as *mut Proc;
     if !curr.is_null() && unsafe { (*curr).p_endpoint != arch_common::com::IDLE } {
@@ -643,116 +558,6 @@ pub unsafe fn smp_ipi_sched_handler() {
                 .p_rts_flags
                 .fetch_or(RtsFlags::PREEMPTED.bits(), Ordering::Relaxed);
         }
-    }
-}
-
-// Sched IPI helpers (send side)
-
-/// Schedule a stop-process IPI for `p`.
-///
-/// If the process is runnable, sends an IPI to its CPU. Otherwise sets
-/// PROC_STOP directly.
-///
-/// # Safety
-///
-/// `p` must point to a valid `Proc` in the process table.
-pub unsafe fn smp_schedule_stop_proc(p: *mut Proc) {
-    if unsafe { (*p).is_runnable() } {
-        unsafe { smp_schedule_sync(p, SCHED_IPI_STOP_PROC) };
-    } else {
-        unsafe {
-            (*p).p_rts_flags
-                .fetch_or(RtsFlags::PROC_STOP.bits(), Ordering::Relaxed);
-        }
-    }
-}
-
-/// Schedule a VM-inhibit IPI for `p`.
-///
-/// If the process is runnable, sends an IPI to its CPU. Otherwise sets
-/// VMINHIBIT directly.
-///
-/// # Safety
-///
-/// `p` must point to a valid `Proc` in the process table.
-pub unsafe fn smp_schedule_vminhibit(p: *mut Proc) {
-    if unsafe { (*p).is_runnable() } {
-        unsafe { smp_schedule_sync(p, SCHED_IPI_VM_INHIBIT) };
-    } else {
-        unsafe {
-            (*p).p_rts_flags
-                .fetch_or(RtsFlags::VMINHIBIT.bits(), Ordering::Relaxed);
-        }
-    }
-}
-
-/// Internal: send a synchronous sched IPI to the CPU that `p` is on,
-/// and wait for the remote CPU to process it.
-///
-/// # Safety
-///
-/// `p` must point to a valid `Proc`. Must be called while holding the
-/// BKL. The target CPU must be different from the current CPU.
-unsafe fn smp_schedule_sync(p: *mut Proc, task: u32) {
-    let cpu = unsafe { (*p).p_cpu as usize };
-    let mycpu = unsafe { cpu_id() as usize };
-
-    // Must not target ourselves
-    assert!(cpu != mycpu, "smp_schedule_sync: target CPU == current CPU");
-
-    // Phase 1: wait for any previous IPI to this target
-    if unsafe { (*SCHED_IPI_DATA.get())[cpu].flags != 0 } {
-        unsafe { bkl_unlock() };
-        while unsafe { (*SCHED_IPI_DATA.get())[cpu].flags != 0 } {
-            // Service our own IPI queue while we wait
-            if unsafe { (*SCHED_IPI_DATA.get())[mycpu].flags != 0 } {
-                unsafe { bkl_lock() };
-                unsafe { smp_sched_handler() };
-                unsafe { bkl_unlock() };
-            }
-            core::hint::spin_loop();
-        }
-        unsafe { bkl_lock() };
-    }
-
-    // Phase 2: post the IPI
-    unsafe {
-        (*SCHED_IPI_DATA.get())[cpu].data = p as u32;
-        (*SCHED_IPI_DATA.get())[cpu].flags |= task;
-    }
-
-    // TODO: arch_send_smp_schedule_ipi(cpu as u32)
-    //       — send the actual IPI via APIC.
-
-    // Phase 3: wait for the remote CPU to clear the flags
-    unsafe { bkl_unlock() };
-    while unsafe { (*SCHED_IPI_DATA.get())[cpu].flags != 0 } {
-        // Service our own IPI queue while we wait
-        if unsafe { (*SCHED_IPI_DATA.get())[mycpu].flags != 0 } {
-            unsafe { bkl_lock() };
-            unsafe { smp_sched_handler() };
-            unsafe { bkl_unlock() };
-        }
-        core::hint::spin_loop();
-    }
-    unsafe { bkl_lock() };
-}
-
-// CPU frequency tracking
-
-/// Set the frequency for a given CPU.
-pub fn cpu_set_freq(cpu: u32, freq: u32) {
-    if (cpu as usize) < CONFIG_MAX_CPUS {
-        CPUS[cpu as usize].freq.store(freq, Ordering::Relaxed);
-    }
-}
-
-/// Get the frequency of a given CPU.
-pub fn cpu_get_freq(cpu: u32) -> u32 {
-    if (cpu as usize) < CONFIG_MAX_CPUS {
-        CPUS[cpu as usize].freq.load(Ordering::Relaxed)
-    } else {
-        0
     }
 }
 
@@ -782,35 +587,6 @@ mod tests {
         unsafe {
             bkl_lock();
             bkl_unlock();
-        }
-    }
-
-    #[test]
-    fn test_cpu_set_get_freq_roundtrip() {
-        cpu_set_freq(0, 2400);
-        assert_eq!(cpu_get_freq(0), 2400);
-
-        cpu_set_freq(1, 3200);
-        assert_eq!(cpu_get_freq(1), 3200);
-    }
-
-    #[test]
-    fn test_cpu_get_freq_out_of_range_returns_zero() {
-        assert_eq!(cpu_get_freq(CONFIG_MAX_CPUS as u32), 0);
-    }
-
-    #[test]
-    fn test_cpu_set_freq_out_of_range_is_noop() {
-        cpu_set_freq(CONFIG_MAX_CPUS as u32, 9999);
-        // Should not panic; result is irrelevant
-    }
-
-    #[test]
-    fn test_smp_sched_handler_zero_flags_is_noop() {
-        unsafe {
-            // With no pending flags, smp_sched_handler should do nothing
-            // and not crash.
-            smp_sched_handler();
         }
     }
 

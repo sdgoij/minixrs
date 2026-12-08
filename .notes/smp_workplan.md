@@ -63,7 +63,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown (x86 + riscv done, no per-process mask yet; aarch64 broadcasts) | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | in progress |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
-| SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
+| SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | done |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
 | SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/switch.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | done |
@@ -495,6 +495,23 @@ restoration in `smp_tlb_shootdown` (it leaves the caller with interrupts off;
 safe because every caller restores sstatus at its next return, but a same-CPU
 U-mode trap loses SIE for the rest of that handler). The shootdown also assumes a
 depth-one BKL caller.
+
+- 2026-12-08: SMP-023 done. Removed the dead sched-IPI scaffolding from
+  `kernel/src/smp.rs`: `smp_ipi_halt_handler` (a `todo!()` with no caller),
+  `smp_sched_handler`, `smp_schedule_stop_proc`, `smp_schedule_vminhibit`,
+  `smp_schedule_sync`, `SchedIpiData`/`SCHED_IPI_DATA`, the three
+  `SCHED_IPI_*` task flags, and the u32 `cpu_set_freq`/`cpu_get_freq`
+  duplicates of the u64 `glo` accessors, plus their tests. Nothing outside
+  `smp.rs` referenced any of them; `smp_schedule`, the alive/TLB counters and
+  the IPI-pending word are live and kept. This also removes the 64-bit
+  pointer truncation in `smp_schedule_sync`. The `0xF2` halt vector in
+  `kernel-boot/src/main.rs` still installs the no-op `iretq` entry, which is
+  the deliberate uninitialised-vector guard, and does not use the deleted
+  function. The module doc now describes per-CPU storage, the recursive BKL,
+  the schedule/TLB IPIs and AP scheduling on the three hardware arches, with
+  wasm/sim single-CPU. The design text in `.notes/smp.md` and
+  `.notes/porting_plan.md` still names the old scaffolding; it is left as
+  historical background, not a description of the current code.
 
 ## SMP-014 design note
 

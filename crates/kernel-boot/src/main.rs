@@ -1088,7 +1088,9 @@ pub unsafe extern "C" fn pick_or_idle_raw() -> *mut kernel::proc::Proc {
         // SAFETY: a documented idle point; drop the lock so another CPU can
         // enter, sleep until an interrupt, then reacquire before retrying.
         unsafe { arch_x86_64::hal::bkl_release_all() };
-        core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        // SAFETY: the CPU is idle with the BKL released; enable interrupts,
+        // halt until one arrives, then disable them again on wake.
+        unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
         unsafe { arch_x86_64::hal::bkl_enter() };
         unsafe { kernel::hal::sched_set_cpu_idle(me, false) };
     }
