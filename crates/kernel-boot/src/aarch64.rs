@@ -229,21 +229,43 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
         arch_aarch64::gic::enable_sgi(0);
     }
 
-    // Publish this CPU before unmasking interrupts, so the BSP cannot send the
-    // schedule IPI until this AP is ready to take it. A pending SGI is queued in
-    // the GIC and delivered as soon as IRQ is unmasked.
+    // Publish this CPU before it can take the schedule IPI, so the BSP does not
+    // send one until this AP is ready. A pending SGI is queued in the GIC.
     kernel::smp::ap_mark_ready(logical as u32);
 
-    // Unmask IRQ (leave FIQ/SError masked) and park. The schedule IPI (SGI 0)
-    // is the only wakeup: this AP's timer is not started, so `wfe` stays until
-    // an SGI arrives and the IRQ entry runs `el1_irq_handler_c`.
+    // Run the scheduler loop with IRQs masked except around the idle wait, the
+    // same shape as x86's `ap_main` (`bkl_enter` requires interrupts masked).
+    // Anything placed on this CPU's queue, or pulled from the BSP's with
+    // `steal_proc`, is entered here; `switch_to_user` releases the whole BKL
+    // depth and never returns, so this loop runs only until the AP first enters
+    // a process. That process's own syscall and fault exits pick the next one.
     unsafe {
-        core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+        kernel::hal::bkl_enter();
     }
     loop {
-        // SAFETY: `wfe` waits for an event; with IRQ unmasked an SGI wakes it.
-        unsafe {
-            core::arch::asm!("wfe", options(nomem, nostack));
+        match unsafe { kernel::sched::pick_next_or_steal() } {
+            Some(next) => {
+                unsafe {
+                    arch_aarch64::cpulocals::set_current_proc(next as u64);
+                    kernel::fpu::restore(next);
+                    arch_aarch64::switch::switch_to_user(next as *const u8)
+                }
+            }
+            None => {
+                let me = unsafe { kernel::smp::cpu_id() };
+                unsafe {
+                    kernel::hal::sched_set_cpu_idle(me, true);
+                    kernel::hal::bkl_release_all();
+                    // Unmask IRQ (leave FIQ/SError masked) only while waiting;
+                    // the schedule SGI (SGI 0) is the only wakeup, since this
+                    // AP's timer is not started.
+                    core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+                    core::arch::asm!("wfe", options(nomem, nostack));
+                    core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+                    kernel::hal::bkl_enter();
+                    kernel::hal::sched_set_cpu_idle(me, false);
+                }
+            }
         }
     }
 }
@@ -666,19 +688,26 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                 // Do NOT notify PM here: that self-wakeup makes PM spin on
                 // notifications (GETKSIG) while real IPC messages — such as
                 // PM_FORK — sit undelivered, livelocking the system.
+                let me = unsafe { kernel::smp::cpu_id() };
                 loop {
                     // Drop the BKL while sleeping so another CPU can enter the
                     // kernel, then reacquire it before resuming kernel work.
-                    // Unmask IRQ so wfi sleeps until the timer fires, then
-                    // re-mask before resuming kernel work.
+                    // Publish this CPU as idle before releasing the lock, so a
+                    // cross-CPU enqueue can wake it with a schedule IPI; after
+                    // the wake, look for locally queued work and then steal
+                    // (pick_next_or_steal) before sleeping again.
                     unsafe {
+                        kernel::hal::sched_set_cpu_idle(me, true);
                         kernel::hal::bkl_release_all();
+                        // Unmask IRQ so wfi sleeps until the timer fires, then
+                        // re-mask before resuming kernel work.
                         core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
                         arch_aarch64::hal::hlt();
                         core::arch::asm!("msr daifset, #2", options(nomem, nostack));
                         kernel::hal::bkl_enter();
+                        kernel::hal::sched_set_cpu_idle(me, false);
                     }
-                    if let Some(next_proc) = unsafe { kernel::sched::pick_proc() } {
+                    if let Some(next_proc) = unsafe { kernel::sched::pick_next_or_steal() } {
                         unsafe {
                             let mf = (*next_proc)
                                 .p_misc_flags
@@ -1122,6 +1151,17 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
             // hardware q registers. Later entries go through the post-syscall
             // hook, which swaps the frame's SIMD block itself.
             kernel::fpu::restore(next_proc as *mut kernel::proc::Proc);
+            // Publish the BSP's current process before entering it: `steal_proc`
+            // on an AP skips whoever is running here, and `enqueue`'s preemption
+            // check needs a current.
+            arch_aarch64::cpulocals::set_current_proc(next_proc as u64);
+            // The boot layout is fixed until now; from here user processes may be
+            // balanced across CPUs. The boot and kernel suites assert a
+            // deterministic single-CPU userspace (and their marker is written
+            // from the BSP while an AP could be printing), so placement stays off
+            // in those builds; the `smp-exec` gate covers it in the real image.
+            #[cfg(not(any(feature = "boot-test", feature = "integration-tests")))]
+            kernel::sched::enable_placement();
             arch_aarch64::switch::switch_to_user(next_proc as *const u8);
         }
         // switch_to_user never returns — we should never reach here.

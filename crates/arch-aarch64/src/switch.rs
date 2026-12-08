@@ -27,9 +27,17 @@ pub unsafe fn set_tls_tpidr_offset(off: u64) {
 pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
     let tls_off = TLS_TPIDR_OFF.load(Ordering::Relaxed);
     unsafe {
+        // Mask IRQs for the release and the `eret`: `bkl_release_all` requires
+        // interrupts masked, and an IRQ in the TTBR0/`eret` window would run on
+        // the still-building user mapping. The `eret` reloads PSTATE from SPSR,
+        // which has the user's IRQ mask clear, so the process starts with IRQs on.
+        core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+        // Release the BKL for the process being resumed. On the BSP boot jump
+        // the lock was never taken (depth 0), so this is a no-op; an AP enters
+        // through its scheduler loop holding one level and this abandons it
+        // before the `eret` to EL0, where no kernel frame is left to release it.
+        crate::hal::bkl_release_all();
         core::arch::asm!(
-            "mov     x20, {proc}",
-
             "ldr     x9, [x20, #288]",
             // TLBI before TTBR0 switch, with I-cache invalidation.
             "dsb     ish",
@@ -74,7 +82,13 @@ pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
             // thread resumes with its own register values (loading them
             // earlier would read p_tls through the user's x20). Skipped when
             // the value is 0 (TLS not configured).
-            "ldr     x21, [x20, {tls_off}]",
+            //
+            // `proc` and `tls_off` are pinned to x20 and x21 by the operands
+            // below: every other GPR is overwritten by the loads above before
+            // this point, so a compiler-chosen register would be clobbered and
+            // the offset read as garbage (measured: `[x20, x20]` when tls_off
+            // landed in x20 and the TLS load read `proc + proc`).
+            "ldr     x21, [x20, x21]",
             "cbz     x21, 1f",
             "msr     tpidr_el0, x21",
             "1:",
@@ -82,8 +96,8 @@ pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
 
             "eret",
 
-            proc = in(reg) proc_ptr,
-            tls_off = in(reg) tls_off,
+            in("x20") proc_ptr,
+            in("x21") tls_off,
             options(noreturn),
         );
     }

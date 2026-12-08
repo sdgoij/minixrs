@@ -449,15 +449,20 @@ Validation: `smp-exec` passes on x86, aarch64 and riscv64; x86 `smp`, `smp-ipi`,
 because their AP loops idle and placement is not enabled there; porting that is
 the remaining SMP-027/028b work.
 
-Attempted that port and reverted it. The aarch64 AP reached its scheduler loop
-and idled; on each migratable enqueue the BSP woke it (a trace showed `e` then
-`w`), but `steal_proc` never found the process and the BSP stalled right after
-`init: starting shell`. The likely cause is a lost wakeup or a BKL/console
-interaction on the AP's first user entry, not the queue logic, which the host
-test covers. The riscv port (same shape, plus releasing the BKL around its
-all-blocked `wfi`) was not separately validated. Both were reverted so the tree
-stays green; the port needs focused debugging with the `smp-exec` gate on those
-arches as the acceptance test.
+Attempted that port, found and fixed the stall. The aarch64 AP reached its
+scheduler loop and was woken on migratable enqueues, but never stole and the BSP
+stopped after `init: starting shell`. The cause was not the queue logic: adding
+the port's code re-rolled the register allocation in `switch_to_user`'s inline
+asm so `tls_off` landed in `x20`, the same register as the proc pointer, and the
+TLS load became `ldr x21, [x20, x20]`. That faulted on the BSP's first user
+entry, so init never forked anything to migrate. Pinning `proc_ptr` to `x20` and
+`tls_off` to `x21` with explicit-register operands fixes it; the asm masks IRQs
+across `bkl_release_all` and the `eret`. The AP loop, boot-jump
+`set_current_proc`/`enable_placement`, and the all-blocked idle loop follow the
+x86 shape. `smp-exec` on aarch64 now passes and a trace confirmed an AP ran a
+runtime process (`ep=32790`) through to the shared counter; the shipped aarch64
+`image` gate also passes. riscv64 still runs both children on the BSP and needs
+the same port.
 
 ## SMP-014 design note
 
