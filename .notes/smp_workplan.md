@@ -69,7 +69,8 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/switch.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | done |
 | SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-026a | done |
 | SMP-027 | M5 | Per-CPU idle procs and the AP schedule loop | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | queued |
-| SMP-028 | M5 | Placement policy, cross-CPU wakeups, real `smp_schedule`/`smp_ipi_*` | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, arch HAL IPI send, `crates/servers/src/sched.rs` | SMP-027 | queued |
+| SMP-028a | M5 | Real `smp_schedule` send path and per-arch `arch_send_smp_schedule_ipi` | `crates/kernel/src/smp.rs`, arch HALs, boot SMP sections | SMP-026b | done |
+| SMP-028b | M5 | Placement policy and cross-CPU wakeups | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | queued |
 | SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/`, boot tests | SMP-028 | queued |
 
 ## Wave 1 acceptance
@@ -399,6 +400,15 @@ refuses to switch on SPP=1, so the rule is future-proof rather than currently
 load-bearing. Gate: riscv64 `qemu`, `boot`, `smp`, `smp-ipi` and `image` pass
 with the lock live; workspace tests, workspace clippy and `just check` green.
 With this, all three hardware arches hold a real BKL on every kernel entry.
+
+SMP-028a implemented the send half of a schedule IPI. `kernel::smp` now records
+`HW_IDS[cpu]` (APIC id on x86, GIC target bit on aarch64, hart id on riscv) and
+`smp_schedule(cpu)` rings a ready target through a uniform
+`hal::arch_send_smp_schedule_ipi(addr)`; the boot-time smp-ipi handshake sends
+through it instead of the arch calls. Gate: `smp-ipi` passes on x86, aarch64 and
+riscv64; workspace tests, workspace clippy and `just check` green. The remaining
+placement chunk is SMP-028b: choose a target CPU, move a runnable process with
+`p_cpu` plus dequeue/enqueue, IPI it, and add cross-CPU wakeups for IPC/timer.
 
 ## SMP-014 design note
 

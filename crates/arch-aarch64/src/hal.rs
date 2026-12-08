@@ -186,6 +186,25 @@ pub fn current_cpu_id() -> u32 {
     crate::cpulocals::current_cpu_index() as u32
 }
 
+/// Ring SGI 0 on the CPU selected by `addr`.
+///
+/// `addr` is this machine's GIC target-list index for the CPU, which equals the
+/// logical CPU index: the boot path stores `cpu as u32`. SGI 0 is the schedule
+/// vector and is not changed here.
+///
+/// # Safety
+///
+/// The caller must hold the BKL or have established the ordering that makes the
+/// target's run queue visible. The GIC must already be enabled (the boot path
+/// does so before any AP is started).
+pub unsafe fn arch_send_smp_schedule_ipi(addr: u32) {
+    // SAFETY: the caller guarantees the GIC is enabled and `addr` is a logical
+    // CPU index whose target-list bit addresses that AP on this machine.
+    unsafe {
+        crate::gic::send_sgi(0, addr);
+    }
+}
+
 pub fn sched_run_q_head() -> *mut [*mut c_void; 16] {
     sched_run_q_head_cpu(current_cpu_id())
 }

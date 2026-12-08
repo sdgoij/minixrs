@@ -209,6 +209,22 @@ pub fn current_cpu_id() -> u32 {
     crate::cpulocals::current_cpu_index() as u32
 }
 
+/// Ring the schedule-IPI vector on the CPU whose hardware APIC id is `addr`.
+///
+/// # Safety
+///
+/// The caller must hold the BKL or have established the ordering that makes the
+/// target's run queue visible. The local APIC and this vector's IDT entry must
+/// already be installed (the boot path does both before any AP is started). The
+/// delivery status is intentionally ignored: a missed IPI does not block the
+/// sender, which is the contract the generic [`kernel::smp::smp_schedule`] wants.
+pub unsafe fn arch_send_smp_schedule_ipi(addr: u32) {
+    // SAFETY: the caller guarantees the IPI subsystem is initialised.
+    unsafe {
+        crate::apic::send_ipi(addr, crate::apic::IPI_VECTOR_SCHED);
+    }
+}
+
 /// `CpuLocalVars` for logical CPU `cpu`, or null when `cpu` is out of range.
 fn cpu_vars(cpu: u32) -> *mut crate::cpulocals::CpuLocalVars {
     // SAFETY: `cpu_local_vars` range-checks the index and returns null when it

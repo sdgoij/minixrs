@@ -84,6 +84,16 @@ pub fn current_cpu_id() -> u32 {
     0
 }
 
+/// Schedule IPI send is a no-op on the simulator.
+///
+/// The simulator has a single CPU, so there is no other processor to interrupt.
+/// The signature matches every other arch so `kernel::hal` stays cfg-free.
+///
+/// # Safety
+///
+/// Trivially safe; kept `unsafe` to match the arch HAL contract.
+pub unsafe fn arch_send_smp_schedule_ipi(_addr: u32) {}
+
 /// # Safety
 ///
 /// `proc` must stay valid for as long as the kernel keeps it current.

@@ -639,6 +639,13 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 }
             }
 
+            // Publish each logical CPU's APIC id so the generic `smp_schedule`
+            // can address it without re-deriving the mapping.
+            for cpu in 0..ncpus {
+                let addr = hw_ids.get(cpu as usize).copied().unwrap_or(0);
+                kernel::smp::set_hw_id(cpu, addr);
+            }
+
             let online = kernel_boot::ap_trampoline::start_aps(ncpus, &hw_ids);
 
             serial_write("SMP: ");
@@ -660,15 +667,9 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 if !kernel::smp::cpu_is_ready(cpu) {
                     continue;
                 }
-                let Some(&hw) = hw_ids.get(cpu as usize) else {
-                    continue;
-                };
-                // SAFETY: the LAPIC is enabled for IPI delivery and `hw` is this
-                // CPU's hardware APIC id from the MADT.
-                if !unsafe { arch_x86_64::apic::send_ipi(hw, arch_x86_64::apic::IPI_VECTOR_SCHED) }
-                {
-                    continue;
-                }
+                // SAFETY: the BSP holds the BKL here and the LAPIC is enabled
+                // for IPI delivery; `smp_schedule` resolves `cpu` to its APIC id.
+                unsafe { kernel::smp::smp_schedule(cpu) };
                 if wait_ipi_alive(cpu) {
                     acked += 1;
                 } else {

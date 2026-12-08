@@ -60,6 +60,15 @@ const CPU_INFO_INIT: CpuInfo = CpuInfo {
 /// Per-CPU information array, indexed by logical CPU ID.
 pub static CPUS: [CpuInfo; CONFIG_MAX_CPUS] = [CPU_INFO_INIT; CONFIG_MAX_CPUS];
 
+/// Hardware address of each logical CPU, indexed by logical CPU ID.
+///
+/// The arch boot path records this after discovery so the generic scheduler can
+/// address a CPU without asking the arch layer to translate a logical id every
+/// time. The value is arch-specific: an APIC id on x86_64, a GIC target-list
+/// index (which equals the logical CPU index) on aarch64, and a hart id on
+/// riscv64.
+static HW_IDS: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
+
 /// Number of CPUs in the system.
 pub static NCPUS: AtomicU32 = AtomicU32::new(1);
 
@@ -186,6 +195,28 @@ pub fn online_cpu_count() -> u32 {
         .take(cpu_count() as usize)
         .filter(|info| info.flags.load(Ordering::Relaxed) & CPU_IS_READY != 0)
         .count() as u32
+}
+
+/// Record the architecture's hardware address for logical CPU `cpu`.
+///
+/// The boot path calls this once per discovered CPU so [`smp_schedule`] can
+/// address it. A `cpu` outside `CONFIG_MAX_CPUS` is ignored rather than
+/// panicking, so a misconfigured topology cannot take the boot down.
+pub fn set_hw_id(cpu: u32, addr: u32) {
+    if let Some(slot) = HW_IDS.get(cpu as usize) {
+        slot.store(addr, Ordering::Relaxed);
+    }
+}
+
+/// The architecture's hardware address for logical CPU `cpu`.
+///
+/// Returns 0 for an index outside `CONFIG_MAX_CPUS`, matching the convention
+/// that an out-of-range query yields "no address" instead of panicking.
+pub fn hw_id(cpu: u32) -> u32 {
+    HW_IDS
+        .get(cpu as usize)
+        .map(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(0)
 }
 
 // AP boot tracking
@@ -388,14 +419,21 @@ pub fn smp_ipi_halt_handler() {
 
 /// Send a schedule IPI to another CPU.
 ///
+/// The caller holds the BKL (or has otherwise established the ordering that
+/// makes the target's run queue visible), so this send takes no lock of its
+/// own: it looks up `cpu`'s hardware address and rings it. A `cpu` at or beyond
+/// `NCPUS`, or one that has not reached `CPU_IS_READY`, is a harmless no-op.
+///
 /// # Safety
 ///
-/// `cpu` must be a valid CPU ID less than `NCPUS`.
+/// The caller must hold the BKL or have established the ordering described
+/// above. `cpu` need not be in range; an out-of-range id is ignored.
 pub unsafe fn smp_schedule(cpu: u32) {
-    // TODO: Call `arch_send_smp_schedule_ipi(cpu)` when the APIC IPI
-    //       primitives are available.
-    let _ = cpu;
-    todo!("smp_schedule: arch_send_smp_schedule_ipi not yet implemented; see porting tracker");
+    if cpu < NCPUS.load(Ordering::Relaxed) && cpu_is_ready(cpu) {
+        // SAFETY: the caller guarantees the BKL/ordering contract above; the
+        // arch HAL only touches this machine's interrupt controller.
+        unsafe { crate::hal::arch_send_smp_schedule_ipi(hw_id(cpu)) };
+    }
 }
 
 /// Handle a schedule IPI's payload on the receiving CPU.
@@ -658,6 +696,54 @@ mod tests {
     fn test_cpu_is_ready_out_of_range_is_false() {
         assert!(!cpu_is_ready(CONFIG_MAX_CPUS as u32));
         assert!(!cpu_is_ready(u32::MAX));
+    }
+
+    #[test]
+    fn test_set_hw_id_roundtrip() {
+        set_hw_id(0, 0xDEAD_BEEF);
+        set_hw_id(1, 0x1234);
+        assert_eq!(hw_id(0), 0xDEAD_BEEF);
+        assert_eq!(hw_id(1), 0x1234);
+        // Restore the default so a sibling test sees a clean table.
+        set_hw_id(0, 0);
+        set_hw_id(1, 0);
+    }
+
+    #[test]
+    fn test_set_hw_id_out_of_range_is_noop() {
+        set_hw_id(CONFIG_MAX_CPUS as u32, 7);
+        set_hw_id(u32::MAX, 9);
+        assert_eq!(hw_id(CONFIG_MAX_CPUS as u32), 0);
+        assert_eq!(hw_id(u32::MAX), 0);
+    }
+
+    #[test]
+    fn test_smp_schedule_not_ready_cpu_is_noop() {
+        reset_smp_globals();
+        // CPU 1 is discovered (below `NCPUS`) but has not marked itself ready,
+        // so the readiness check must suppress the send rather than let the HAL
+        // try to ring it.
+        NCPUS.store(2, Ordering::Relaxed);
+        unsafe {
+            smp_schedule(1);
+            // Out-of-range ids are ignored too, without panicking.
+            smp_schedule(CONFIG_MAX_CPUS as u32);
+            smp_schedule(u32::MAX);
+        }
+        assert!(!cpu_is_ready(1));
+        reset_smp_globals();
+    }
+
+    #[test]
+    fn test_smp_schedule_ready_cpu_reaches_hal() {
+        // On host builds the HAL send is a no-op, so this only proves the
+        // readiness check admits a ready target and the call does not panic.
+        reset_smp_globals();
+        NCPUS.store(2, Ordering::Relaxed);
+        ap_mark_ready(1);
+        assert!(cpu_is_ready(1));
+        unsafe { smp_schedule(1) };
+        reset_smp_globals();
     }
 
     #[test]

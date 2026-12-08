@@ -970,6 +970,14 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
                 }
             }
 
+            // Publish each logical CPU's hart id so the generic `smp_schedule`
+            // can address it. Hart ids are u64 but fit u32 on every target this
+            // port runs, which is the width the generic table stores.
+            for cpu in 0..ncpus {
+                let hart = hw_ids.get(cpu as usize).copied().unwrap_or(0) as u32;
+                kernel::smp::set_hw_id(cpu, hart);
+            }
+
             let online = start_aps(ncpus, &hw_ids);
 
             serial_write("SMP: ");
@@ -984,28 +992,18 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
             // Send one schedule IPI to every AP that came online and wait for
             // the acknowledgements. S-mode cannot read `mhartid`, so the AP has
             // no per-CPU identity yet; a single global counter proves delivery,
-            // not which hart answered. `hart_mask` bit 0 with
-            // `hart_mask_base = hart` targets exactly that hart: SBI forms the
-            // target set as `base + bit index`.
+            // not which hart answered. `smp_schedule` resolves each logical CPU
+            // to the hart id published above.
             let started = online.saturating_sub(1);
             let mut sent = 0u32;
             for cpu in 1..ncpus {
                 if !kernel::smp::cpu_is_ready(cpu) {
                     continue;
                 }
-                let Some(&hart) = hw_ids.get(cpu as usize) else {
-                    continue;
-                };
-                match arch_riscv64::sbi::send_ipi(1, hart) {
-                    Ok(()) => sent += 1,
-                    Err(err) => {
-                        serial_write("SMP: ipi to hart ");
-                        serial_write_u64_dec(hart);
-                        serial_write(" failed (SBI ");
-                        serial_write_u64_dec(err);
-                        serial_write("); skipping\n");
-                    }
-                }
+                // SAFETY: the BSP holds the BKL here; `smp_schedule` resolves
+                // `cpu` to its hart id and no-ops for an unready target.
+                unsafe { kernel::smp::smp_schedule(cpu) };
+                sent += 1;
             }
             let acked = wait_ipi_global(sent);
             serial_write("SMP: ipi ");

@@ -1045,6 +1045,12 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                 }
             }
 
+            // Publish each logical CPU's GIC target index (which equals its
+            // logical id) so the generic `smp_schedule` can address it.
+            for cpu in 0..ncpus {
+                kernel::smp::set_hw_id(cpu, cpu);
+            }
+
             let online = match method {
                 Some(m) if ncpus > 1 => start_aps(ncpus, &mpidrs, m),
                 _ => 1,
@@ -1069,11 +1075,10 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                 if !kernel::smp::cpu_is_ready(cpu) {
                     continue;
                 }
-                // SAFETY: the GIC is enabled and `cpu` is a logical id whose
-                // target-list bit addresses that AP's CPU interface on this
-                // machine (QEMU maps one PE per bit).
+                // SAFETY: the BSP holds the BKL here and the GIC is enabled;
+                // `smp_schedule` resolves `cpu` to its target-list index.
                 unsafe {
-                    arch_aarch64::gic::send_sgi(0, cpu);
+                    kernel::smp::smp_schedule(cpu);
                 }
                 if wait_ipi_alive(cpu) {
                     acked += 1;

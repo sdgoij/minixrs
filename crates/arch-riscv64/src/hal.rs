@@ -1283,6 +1283,22 @@ pub fn current_cpu_id() -> u32 {
     crate::cpulocals::current_cpu_index() as u32
 }
 
+/// Send a software interrupt to the hart whose id is `addr`.
+///
+/// SBI fixes the target set as `addr + bit index`, so a one-bit mask with a
+/// base of `addr` targets exactly that hart. The SBI error is deliberately not
+/// propagated: a hart that misses the IPI rechecks its run queue at its next
+/// scheduling point, and the sender has no recovery path here.
+///
+/// # Safety
+///
+/// The caller must hold the BKL or have established the ordering that makes the
+/// target's run queue visible.
+pub unsafe fn arch_send_smp_schedule_ipi(addr: u32) {
+    // Best-effort send; see the note above on why the SBI result is dropped.
+    let _ = crate::sbi::send_ipi(1, addr as u64);
+}
+
 /// Get the run queue head pointer array for the calling CPU.
 pub fn sched_run_q_head() -> *mut [*mut core::ffi::c_void; 16] {
     sched_run_q_head_cpu(current_cpu_id())
