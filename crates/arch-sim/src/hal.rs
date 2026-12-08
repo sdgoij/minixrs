@@ -27,13 +27,25 @@ pub use crate::mcontext::Mcontext;
 
 const NR_QUEUES: usize = 16;
 
-static CURRENT_PROC: AtomicUsize = AtomicUsize::new(0);
-static SMP_PROC: AtomicUsize = AtomicUsize::new(0);
-static BILL_PROC: AtomicUsize = AtomicUsize::new(0);
-static RUN_Q_HEAD: crate::Shared<[*mut c_void; NR_QUEUES]> =
-    crate::Shared::new([null_mut(); NR_QUEUES]);
-static RUN_Q_TAIL: crate::Shared<[*mut c_void; NR_QUEUES]> =
-    crate::Shared::new([null_mut(); NR_QUEUES]);
+/// Storage bound for the per-CPU arrays, not the online CPU count. The
+/// simulator runs one CPU, so `cpu_id()` still reports 0 and the kernel's
+/// `NCPUS` stays 1, but a host test can hand a process `p_cpu = 1` and observe
+/// its queue entry land in slot 1.
+pub const MAX_CPUS: usize = 8;
+
+/// Size of the per-CPU backing store; see [`MAX_CPUS`].
+pub fn max_cpus() -> usize {
+    MAX_CPUS
+}
+
+static CURRENT_PROC: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+static SMP_PROC: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+static BILL_PROC: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+static CPU_IS_IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static RUN_Q_HEAD: [crate::Shared<[*mut c_void; NR_QUEUES]>; MAX_CPUS] =
+    [const { crate::Shared::new([null_mut(); NR_QUEUES]) }; MAX_CPUS];
+static RUN_Q_TAIL: [crate::Shared<[*mut c_void; NR_QUEUES]>; MAX_CPUS] =
+    [const { crate::Shared::new([null_mut(); NR_QUEUES]) }; MAX_CPUS];
 static CPULOCALS_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
@@ -47,37 +59,66 @@ pub fn init() {
 ///
 /// Caller must not hold another borrow of the per-CPU state.
 pub unsafe fn init_cpulocals() {
-    // SAFETY: single-threaded; the kernel does not race its own boot.
+    // SAFETY: single-threaded; the kernel does not race its own boot. Every
+    // slot is cleared, not only CPU 0, so a test that uses a numbered slot
+    // starts from a known-empty queue.
     unsafe {
-        for q in RUN_Q_HEAD.get().iter_mut() {
-            *q = null_mut();
+        for head in RUN_Q_HEAD.iter() {
+            for q in head.get().iter_mut() {
+                *q = null_mut();
+            }
         }
-        for q in RUN_Q_TAIL.get().iter_mut() {
-            *q = null_mut();
+        for tail in RUN_Q_TAIL.iter() {
+            for q in tail.get().iter_mut() {
+                *q = null_mut();
+            }
         }
     }
     CPULOCALS_READY.store(true, Ordering::Relaxed);
+}
+
+/// Logical id of the calling CPU. The simulator runs a single CPU, so this is
+/// always 0; the arrays behind the indexed accessors still have `MAX_CPUS`
+/// slots so a host test can address another slot directly.
+pub fn current_cpu_id() -> u32 {
+    0
 }
 
 /// # Safety
 ///
 /// `proc` must stay valid for as long as the kernel keeps it current.
 pub unsafe fn set_current_proc(proc: *mut c_void) {
-    CURRENT_PROC.store(proc as usize, Ordering::Relaxed);
+    if let Some(slot) = CURRENT_PROC.get(current_cpu_id() as usize) {
+        slot.store(proc as usize, Ordering::Relaxed);
+    }
 }
 
 pub fn current_proc() -> *mut c_void {
-    CURRENT_PROC.load(Ordering::Relaxed) as *mut c_void
+    sched_current_proc_cpu(current_cpu_id())
 }
 
 pub fn sched_run_q_head() -> *mut [*mut c_void; NR_QUEUES] {
-    // SAFETY: single-threaded; the kernel stores only Proc pointers here.
-    unsafe { RUN_Q_HEAD.get() as *mut [*mut c_void; NR_QUEUES] }
+    sched_run_q_head_cpu(current_cpu_id())
 }
 
 pub fn sched_run_q_tail() -> *mut [*mut c_void; NR_QUEUES] {
-    // SAFETY: single-threaded; see `sched_run_q_head`.
-    unsafe { RUN_Q_TAIL.get() as *mut [*mut c_void; NR_QUEUES] }
+    sched_run_q_tail_cpu(current_cpu_id())
+}
+
+pub fn sched_run_q_head_cpu(cpu: u32) -> *mut [*mut c_void; NR_QUEUES] {
+    match RUN_Q_HEAD.get(cpu as usize) {
+        // SAFETY: single-threaded; the kernel stores only Proc pointers here.
+        Some(q) => unsafe { q.get() as *mut [*mut c_void; NR_QUEUES] },
+        None => null_mut(),
+    }
+}
+
+pub fn sched_run_q_tail_cpu(cpu: u32) -> *mut [*mut c_void; NR_QUEUES] {
+    match RUN_Q_TAIL.get(cpu as usize) {
+        // SAFETY: single-threaded; see `sched_run_q_head_cpu`.
+        Some(q) => unsafe { q.get() as *mut [*mut c_void; NR_QUEUES] },
+        None => null_mut(),
+    }
 }
 
 pub fn sched_nr_queues() -> usize {
@@ -88,26 +129,71 @@ pub fn sched_current_proc() -> *mut c_void {
     current_proc()
 }
 
+pub fn sched_current_proc_cpu(cpu: u32) -> *mut c_void {
+    match CURRENT_PROC.get(cpu as usize) {
+        Some(p) => p.load(Ordering::Relaxed) as *mut c_void,
+        None => null_mut(),
+    }
+}
+
 pub fn sched_bill_proc() -> *mut c_void {
-    BILL_PROC.load(Ordering::Relaxed) as *mut c_void
+    sched_bill_proc_cpu(current_cpu_id())
+}
+
+pub fn sched_bill_proc_cpu(cpu: u32) -> *mut c_void {
+    match BILL_PROC.get(cpu as usize) {
+        Some(p) => p.load(Ordering::Relaxed) as *mut c_void,
+        None => null_mut(),
+    }
 }
 
 /// # Safety
 ///
 /// `proc` must stay valid while the kernel might bill it.
 pub unsafe fn sched_set_bill_proc(proc: *mut c_void) {
-    BILL_PROC.store(proc as usize, Ordering::Relaxed);
+    // SAFETY: forwarded to the per-CPU setter; see its contract.
+    unsafe { sched_set_bill_proc_cpu(current_cpu_id(), proc) };
+}
+
+/// # Safety
+///
+/// `proc` must stay valid while the kernel might bill it.
+pub unsafe fn sched_set_bill_proc_cpu(cpu: u32, proc: *mut c_void) {
+    if let Some(slot) = BILL_PROC.get(cpu as usize) {
+        slot.store(proc as usize, Ordering::Relaxed);
+    }
+}
+
+pub fn sched_cpu_is_idle(cpu: u32) -> bool {
+    match CPU_IS_IDLE.get(cpu as usize) {
+        Some(slot) => slot.load(Ordering::Relaxed),
+        None => false,
+    }
+}
+
+/// # Safety
+///
+/// No preconditions; `unsafe` to match the per-CPU HAL surface.
+pub unsafe fn sched_set_cpu_idle(cpu: u32, idle: bool) {
+    if let Some(slot) = CPU_IS_IDLE.get(cpu as usize) {
+        slot.store(idle, Ordering::Relaxed);
+    }
 }
 
 pub fn smp_proc_ptr() -> *mut c_void {
-    SMP_PROC.load(Ordering::Relaxed) as *mut c_void
+    match SMP_PROC.get(current_cpu_id() as usize) {
+        Some(p) => p.load(Ordering::Relaxed) as *mut c_void,
+        None => null_mut(),
+    }
 }
 
 /// # Safety
 ///
 /// `proc` must stay valid while the kernel might report it.
 pub unsafe fn smp_set_proc_ptr(proc: *mut c_void) {
-    SMP_PROC.store(proc as usize, Ordering::Relaxed);
+    if let Some(slot) = SMP_PROC.get(current_cpu_id() as usize) {
+        slot.store(proc as usize, Ordering::Relaxed);
+    }
 }
 
 /// Single CPU. The simulator has no APIC and no secondary processors.
@@ -916,3 +1002,67 @@ pub unsafe fn cmos_read(reg: u8) -> u8 {
 ///
 /// No preconditions; writes are discarded.
 pub unsafe fn cmos_write(_reg: u8, _val: u8) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_cpus_has_at_least_two_slots() {
+        // Read through the accessor so the value is not a const literal the
+        // constant-assertion lint folds away.
+        assert!(max_cpus() >= 2);
+        assert_eq!(max_cpus(), MAX_CPUS);
+    }
+
+    #[test]
+    fn run_queue_slots_are_distinct_and_bounded() {
+        let q0 = sched_run_q_head_cpu(0);
+        let q1 = sched_run_q_head_cpu(1);
+        assert!(!q0.is_null());
+        assert!(!q1.is_null());
+        assert_ne!(q0, q1);
+
+        let t0 = sched_run_q_tail_cpu(0);
+        let t1 = sched_run_q_tail_cpu(1);
+        assert!(!t0.is_null());
+        assert!(!t1.is_null());
+        assert_ne!(t0, t1);
+
+        assert!(sched_run_q_head_cpu(MAX_CPUS as u32).is_null());
+        assert!(sched_run_q_tail_cpu(MAX_CPUS as u32).is_null());
+    }
+
+    #[test]
+    fn bill_proc_is_per_cpu() {
+        assert!(sched_bill_proc_cpu(MAX_CPUS as u32).is_null());
+
+        // A stack slot is aligned for `u64` and never dereferenced; only the
+        // pointer value is stored and read back.
+        let mut dummy: u64 = 0;
+        let p = core::ptr::addr_of_mut!(dummy) as *mut c_void;
+
+        // SAFETY: `p` is never dereferenced and `RUST_TEST_THREADS = 1` keeps
+        // the per-CPU statics to this test.
+        unsafe { sched_set_bill_proc_cpu(1, p) };
+        assert_eq!(sched_bill_proc_cpu(1), p);
+        assert_ne!(sched_bill_proc_cpu(0), p);
+    }
+
+    #[test]
+    fn idle_flag_is_per_cpu() {
+        // Out of range is a no-op and reports false, never a panic.
+        // SAFETY: no pointers are involved; this only sets a per-CPU flag.
+        unsafe { sched_set_cpu_idle(MAX_CPUS as u32, true) };
+        assert!(!sched_cpu_is_idle(MAX_CPUS as u32));
+
+        // SAFETY: see above.
+        unsafe { sched_set_cpu_idle(1, true) };
+        assert!(sched_cpu_is_idle(1));
+        assert!(!sched_cpu_is_idle(0));
+
+        // SAFETY: see above.
+        unsafe { sched_set_cpu_idle(1, false) };
+        assert!(!sched_cpu_is_idle(1));
+    }
+}

@@ -174,12 +174,24 @@ pub unsafe fn init_cpulocals() {
     unsafe { crate::cpulocals::init_cpulocals() }
 }
 
+/// Maximum number of CPUs with per-CPU storage.
+pub fn max_cpus() -> usize {
+    crate::cpulocals::MAX_CPUS
+}
+
+/// Logical id of the calling CPU.
+///
+/// Milestone M4 replaces the constant mapping with the TPIDR_EL1 lookup.
+pub fn current_cpu_id() -> u32 {
+    crate::cpulocals::current_cpu_index() as u32
+}
+
 pub fn sched_run_q_head() -> *mut [*mut c_void; 16] {
-    crate::cpulocals::run_q_head_ptr()
+    sched_run_q_head_cpu(current_cpu_id())
 }
 
 pub fn sched_run_q_tail() -> *mut [*mut c_void; 16] {
-    crate::cpulocals::run_q_tail_ptr()
+    sched_run_q_tail_cpu(current_cpu_id())
 }
 
 pub fn sched_nr_queues() -> usize {
@@ -187,16 +199,94 @@ pub fn sched_nr_queues() -> usize {
 }
 
 pub fn sched_current_proc() -> *mut c_void {
-    crate::cpulocals::current_proc() as *mut c_void
+    sched_current_proc_cpu(current_cpu_id())
 }
 
 pub fn sched_bill_proc() -> *mut c_void {
-    crate::cpulocals::bill_proc() as *mut c_void
+    sched_bill_proc_cpu(current_cpu_id())
 }
 
 pub unsafe fn sched_set_bill_proc(proc: *mut c_void) {
     unsafe {
-        crate::cpulocals::set_bill_proc(proc as u64);
+        sched_set_bill_proc_cpu(current_cpu_id(), proc);
+    }
+}
+
+/// Run-queue head array for `cpu`, or null when `cpu` is out of range.
+pub fn sched_run_q_head_cpu(cpu: u32) -> *mut [*mut c_void; 16] {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::addr_of_mut!((*storage).run_q_head) }
+}
+
+/// Run-queue tail array for `cpu`, or null when `cpu` is out of range.
+pub fn sched_run_q_tail_cpu(cpu: u32) -> *mut [*mut c_void; 16] {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::addr_of_mut!((*storage).run_q_tail) }
+}
+
+/// Current process of `cpu`, or null when `cpu` is out of range.
+pub fn sched_current_proc_cpu(cpu: u32) -> *mut c_void {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { (*storage).current_proc as *mut c_void }
+}
+
+/// Billable process of `cpu`, or null when `cpu` is out of range.
+pub fn sched_bill_proc_cpu(cpu: u32) -> *mut c_void {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { (*storage).bill_proc as *mut c_void }
+}
+
+/// Set the billable process of `cpu`; out of range is a no-op.
+///
+/// # Safety
+///
+/// `proc` must point to a valid Proc or be null.
+pub unsafe fn sched_set_bill_proc_cpu(cpu: u32, proc: *mut c_void) {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return;
+    }
+    unsafe {
+        core::ptr::write_volatile(&raw mut (*storage).bill_proc, proc as u64);
+    }
+}
+
+/// Whether `cpu` is in its idle loop; false when `cpu` is out of range.
+pub fn sched_cpu_is_idle(cpu: u32) -> bool {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return false;
+    }
+    unsafe { (*storage).cpu_is_idle.load(Ordering::Relaxed) != 0 }
+}
+
+/// Set the idle flag of `cpu`; out of range is a no-op.
+///
+/// # Safety
+///
+/// The store is qualified `Relaxed`, so it orders no other memory access: a
+/// caller that acts on the flag must supply its own synchronization.
+pub unsafe fn sched_set_cpu_idle(cpu: u32, idle: bool) {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return;
+    }
+    unsafe {
+        (*storage)
+            .cpu_is_idle
+            .store(u32::from(idle), Ordering::Relaxed);
     }
 }
 

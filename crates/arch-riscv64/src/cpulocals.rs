@@ -1,20 +1,26 @@
-//! RISC-V64 per-CPU data — stored via the `tp` (x4) register.
+//! RISC-V64 per-CPU data.
 //!
-//! On RISC-V, `tp` (x4 / thread pointer) serves the same role as
-//! x86_64's GS segment: it points to a per-CPU structure holding
-//! kernel context for the currently running hart.
+//! On RISC-V, `tp` (x4 / thread pointer) is the *user* thread pointer: the trap
+//! frame saves and restores it, so kernel code cannot read it to find the
+//! current CPU. Per-CPU storage is therefore an array indexed by logical CPU id,
+//! and the current CPU comes from [`current_cpu_index`].
 //!
-//! Unlike x86_64's `swapgs` mechanism, we can read/write tp
-//! directly with `mv` instructions.
+//! Milestone M0 keeps every access on logical CPU 0, the boot CPU; the
+//! `mhartid` to logical-id mapping and the AP bring-up that fills the other
+//! entries arrive in milestone M3.
 
 #![cfg(target_arch = "riscv64")]
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::AtomicU32;
+
+/// Maximum number of CPUs with per-CPU storage.
+pub const MAX_CPUS: usize = 8;
 
 /// Per-CPU storage structure.
 ///
-/// Each hart has its own copy of this structure. The `tp` register
-/// points to the current hart's instance.
+/// One instance per CPU. `tp` is the user thread pointer and points here only
+/// as a boot-time value; lookups go through [`percpu`], never through `tp`.
 #[repr(C)]
 pub struct PerCpuStorage {
     /// Current process pointer (opaque, kernel Proc).
@@ -31,16 +37,23 @@ pub struct PerCpuStorage {
     pub run_q_head: [*mut core::ffi::c_void; 16],
     /// Ready list tail pointers (one per priority queue, up to 16).
     pub run_q_tail: [*mut core::ffi::c_void; 16],
+    /// Non-zero while this CPU runs its idle loop (atomic: read across CPUs).
+    pub cpu_is_idle: AtomicU32,
 }
 
-pub fn run_q_head_ptr() -> *mut [*mut core::ffi::c_void; 16] {
-    let storage = tp_ptr() as *mut PerCpuStorage;
-    unsafe { core::ptr::addr_of_mut!((*storage).run_q_head) }
-}
-
-pub fn run_q_tail_ptr() -> *mut [*mut core::ffi::c_void; 16] {
-    let storage = tp_ptr() as *mut PerCpuStorage;
-    unsafe { core::ptr::addr_of_mut!((*storage).run_q_tail) }
+impl PerCpuStorage {
+    const fn new_zeroed() -> Self {
+        Self {
+            current_proc: 0,
+            kernel_stack_top: 0,
+            hart_id: 0,
+            tsc_ctr_switch: 0,
+            bill_proc: 0,
+            run_q_head: [core::ptr::null_mut(); 16],
+            run_q_tail: [core::ptr::null_mut(); 16],
+            cpu_is_idle: AtomicU32::new(0),
+        }
+    }
 }
 
 pub struct BootCpuStorageCell(UnsafeCell<PerCpuStorage>);
@@ -54,28 +67,39 @@ impl BootCpuStorageCell {
     }
 }
 
-/// Static storage for the boot hart (hart 0).
-/// APs will allocate their own during SMP init.
-pub static BOOT_CPU_STORAGE: BootCpuStorageCell = BootCpuStorageCell::new(PerCpuStorage {
-    current_proc: 0,
-    kernel_stack_top: 0,
-    hart_id: 0,
-    tsc_ctr_switch: 0,
-    bill_proc: 0,
-    run_q_head: [core::ptr::null_mut(); 16],
-    run_q_tail: [core::ptr::null_mut(); 16],
-});
+/// One storage block per CPU; index 0 belongs to the boot CPU.
+pub static PERCPU: [BootCpuStorageCell; MAX_CPUS] =
+    [const { BootCpuStorageCell::new(PerCpuStorage::new_zeroed()) }; MAX_CPUS];
 
-/// Initialize per-CPU storage for the boot hart.
+/// Logical index of the calling CPU.
 ///
-/// Sets `tp` to point to `BOOT_CPU_STORAGE`.
+/// Milestone M3 replaces this constant with the `mhartid` to logical id
+/// mapping.
+pub fn current_cpu_index() -> usize {
+    0
+}
+
+/// Pointer to the storage for `cpu`, or null when `cpu` is out of range.
 ///
 /// # Safety
 ///
-/// Must be called once during early boot on the BSP.
-pub unsafe fn init_cpulocals() {
-    let ptr = BOOT_CPU_STORAGE.get() as u64;
-    set_tp_pointer(ptr);
+/// The pointer aliases shared storage: no caller may hold a reference to it
+/// while another CPU may write through the same pointer.
+pub unsafe fn percpu(cpu: usize) -> *mut PerCpuStorage {
+    match PERCPU.get(cpu) {
+        Some(cell) => cell.get(),
+        None => core::ptr::null_mut(),
+    }
+}
+
+pub fn run_q_head_ptr() -> *mut [*mut core::ffi::c_void; 16] {
+    let storage = unsafe { percpu(current_cpu_index()) };
+    unsafe { core::ptr::addr_of_mut!((*storage).run_q_head) }
+}
+
+pub fn run_q_tail_ptr() -> *mut [*mut core::ffi::c_void; 16] {
+    let storage = unsafe { percpu(current_cpu_index()) };
+    unsafe { core::ptr::addr_of_mut!((*storage).run_q_tail) }
 }
 
 /// Set the tp register to point to a PerCpuStorage instance.
@@ -85,14 +109,28 @@ fn set_tp_pointer(addr: u64) {
     }
 }
 
-/// Get the boot CPU's PerCpuStorage pointer.
+/// Initialize per-CPU storage for the boot hart.
 ///
-/// WARNING: tp register may hold a user value (restored from trap frame),
-/// so we CANNOT read it from the CPU register. Always return BOOT_CPU_STORAGE
-/// directly. SMP support will need a different mechanism (e.g., a dedicated
-/// CSR or mhartid-based lookup).
+/// Points `tp` at CPU 0's block. `tp` is the user thread pointer and the trap
+/// frame restores it on the way back to user mode, so this value is only the
+/// boot-time one; the CPU is found through [`current_cpu_index`], not `tp`.
+///
+/// # Safety
+///
+/// Must be called once during early boot on the BSP.
+pub unsafe fn init_cpulocals() {
+    let ptr = unsafe { percpu(0) } as u64;
+    set_tp_pointer(ptr);
+}
+
+/// Get the storage for the current CPU.
+///
+/// WARNING: `tp` may hold a user value (restored from the trap frame), so we
+/// CANNOT read it to find the current CPU. It comes from
+/// [`current_cpu_index`], which is below `MAX_CPUS`, so the pointer is never
+/// null.
 fn tp_ptr() -> *mut PerCpuStorage {
-    BOOT_CPU_STORAGE.get()
+    unsafe { percpu(current_cpu_index()) }
 }
 
 /// Set the current process pointer for this hart.
@@ -102,25 +140,23 @@ fn tp_ptr() -> *mut PerCpuStorage {
 /// `proc` must point to a valid `Proc` or be null.
 pub unsafe fn set_current_proc(proc: u64) {
     unsafe {
-        // SAFETY: BOOT_CPU_STORAGE is a static mut accessed directly.
-        // tp register may hold a user value (restored from trap frame),
-        // so we MUST NOT use tp_ptr() here. Access the static directly.
-        core::ptr::write_volatile(&raw mut (*BOOT_CPU_STORAGE.get()).current_proc, proc);
+        // The tp register may hold a user value (restored from the trap frame),
+        // so the current CPU comes from current_cpu_index(), never from tp.
+        core::ptr::write_volatile(&raw mut (*percpu(current_cpu_index())).current_proc, proc);
     }
 }
 
 /// Get the current process pointer for this hart.
 pub fn current_proc() -> u64 {
     unsafe {
-        // SAFETY: BOOT_CPU_STORAGE is a static mut accessed directly.
-        // tp register may hold a user value — do NOT use tp_ptr().
-        core::ptr::read_volatile(&raw const (*BOOT_CPU_STORAGE.get()).current_proc)
+        // The tp register may hold a user value; do not read it to find the CPU.
+        core::ptr::read_volatile(&raw const (*percpu(current_cpu_index())).current_proc)
     }
 }
 
 /// Get the billable process pointer for this hart.
 pub fn bill_proc() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const (*BOOT_CPU_STORAGE.get()).bill_proc) }
+    unsafe { core::ptr::read_volatile(&raw const (*percpu(current_cpu_index())).bill_proc) }
 }
 
 /// Set the billable process pointer for this hart.
@@ -130,7 +166,7 @@ pub fn bill_proc() -> u64 {
 /// `proc` must point to a valid `Proc` or be 0.
 pub unsafe fn set_bill_proc(proc: u64) {
     unsafe {
-        core::ptr::write_volatile(&raw mut (*BOOT_CPU_STORAGE.get()).bill_proc, proc);
+        core::ptr::write_volatile(&raw mut (*percpu(current_cpu_index())).bill_proc, proc);
     }
 }
 
@@ -171,12 +207,20 @@ pub unsafe fn set_hart_id(id: u32) {
 }
 
 /// Read the TSC context-switch timestamp.
+///
+/// # Safety
+///
+/// CPU locals must be initialized.
 pub unsafe fn tsc_ctr_switch() -> u64 {
     let storage = tp_ptr();
     unsafe { (*storage).tsc_ctr_switch }
 }
 
 /// Write the TSC context-switch timestamp.
+///
+/// # Safety
+///
+/// CPU locals must be initialized and no other CPU may access this field.
 pub unsafe fn set_tsc_ctr_switch(val: u64) {
     let storage = tp_ptr();
     unsafe {
@@ -187,18 +231,55 @@ pub unsafe fn set_tsc_ctr_switch(val: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::Ordering;
 
     #[test]
     fn test_storage_size() {
-        assert_eq!(core::mem::size_of::<PerCpuStorage>(), 64);
+        // Two 16-pointer run-queue arrays plus the scalar fields put the
+        // current layout at 304 bytes; the old 64-byte assertion was stale.
+        assert_eq!(core::mem::size_of::<PerCpuStorage>(), 304);
+    }
+
+    #[test]
+    fn test_max_cpus() {
+        const { assert!(MAX_CPUS >= 1) };
     }
 
     #[test]
     fn test_boot_storage_initialized() {
         unsafe {
-            assert_eq!((*BOOT_CPU_STORAGE.get()).current_proc, 0);
-            assert_eq!((*BOOT_CPU_STORAGE.get()).hart_id, 0);
-            assert_eq!((*BOOT_CPU_STORAGE.get()).tsc_ctr_switch, 0);
+            assert_eq!((*percpu(0)).current_proc, 0);
+            assert_eq!((*percpu(0)).hart_id, 0);
+            assert_eq!((*percpu(0)).tsc_ctr_switch, 0);
+            assert_eq!((*percpu(0)).cpu_is_idle.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn test_percpu_blocks_are_non_null_and_distinct() {
+        let cpu0 = unsafe { percpu(0) };
+        let cpu1 = unsafe { percpu(1) };
+        assert!(!cpu0.is_null());
+        assert!(!cpu1.is_null());
+        assert_ne!(cpu0 as usize, cpu1 as usize);
+    }
+
+    #[test]
+    fn test_percpu_out_of_range_is_null() {
+        assert!(unsafe { percpu(MAX_CPUS) }.is_null());
+    }
+
+    #[test]
+    fn test_cpu1_write_leaves_cpu0_untouched() {
+        const MARKER: u64 = 0xDEAD_BEEF;
+        unsafe {
+            let cpu0 = percpu(0);
+            let cpu1 = percpu(1);
+            let saved = (*cpu0).current_proc;
+            (*cpu1).current_proc = MARKER;
+            assert_eq!((*cpu0).current_proc, saved);
+            assert_eq!((*cpu1).current_proc, MARKER);
+            (*cpu1).current_proc = 0;
         }
     }
 }

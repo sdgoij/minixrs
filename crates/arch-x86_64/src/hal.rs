@@ -195,14 +195,135 @@ pub unsafe fn init_cpulocals() {
     unsafe { crate::cpulocals::init_cpulocals() }
 }
 
-/// Get the run queue head pointer array from per-CPU storage.
-pub fn sched_run_q_head() -> *mut [*mut core::ffi::c_void; 16] {
-    unsafe { crate::cpulocals::CPU_LOCAL_STORAGE.run_q_head_ptr() }
+/// Maximum number of logical CPUs the per-CPU storage supports.
+pub fn max_cpus() -> usize {
+    crate::cpulocals::MAX_CPUS
 }
 
-/// Get the run queue tail pointer array from per-CPU storage.
+/// Logical id of the calling CPU.
+///
+/// Milestone M0 always returns 0. Milestone M2 replaces the underlying mapping
+/// with the APIC-id-to-logical translation. This is distinct from `cpu_id`,
+/// which reports the hardware APIC id.
+pub fn current_cpu_id() -> u32 {
+    crate::cpulocals::current_cpu_index() as u32
+}
+
+/// `CpuLocalVars` for logical CPU `cpu`, or null when `cpu` is out of range.
+fn cpu_vars(cpu: u32) -> *mut crate::cpulocals::CpuLocalVars {
+    // SAFETY: `cpu_local_vars` range-checks the index and returns null when it
+    // is out of bounds, so nothing is dereferenced here.
+    unsafe { crate::cpulocals::cpu_local_vars(cpu as usize) }
+}
+
+/// Get the run queue head array for logical CPU `cpu`.
+///
+/// Returns null when `cpu` is out of range (no panic).
+pub fn sched_run_q_head_cpu(cpu: u32) -> *mut [*mut core::ffi::c_void; 16] {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vars` is non-null and points at a valid static `CpuLocalVars`.
+    unsafe { &raw mut (*vars).run_q_head }
+}
+
+/// Get the run queue tail array for logical CPU `cpu`.
+///
+/// Returns null when `cpu` is out of range (no panic).
+pub fn sched_run_q_tail_cpu(cpu: u32) -> *mut [*mut core::ffi::c_void; 16] {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vars` is non-null and points at a valid static `CpuLocalVars`.
+    unsafe { &raw mut (*vars).run_q_tail }
+}
+
+/// Get the current process pointer for logical CPU `cpu`.
+///
+/// Returns null when `cpu` is out of range (no panic).
+pub fn sched_current_proc_cpu(cpu: u32) -> *mut core::ffi::c_void {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vars` is non-null and points at a valid static `CpuLocalVars`.
+    unsafe { (*vars).proc_ptr }
+}
+
+/// Get the billable process pointer for logical CPU `cpu`.
+///
+/// Returns null when `cpu` is out of range (no panic).
+pub fn sched_bill_proc_cpu(cpu: u32) -> *mut core::ffi::c_void {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vars` is non-null and points at a valid static `CpuLocalVars`.
+    unsafe { (*vars).bill_ptr }
+}
+
+/// Set the billable process pointer for logical CPU `cpu`.
+///
+/// Out-of-range `cpu` is a no-op (no panic).
+///
+/// # Safety
+///
+/// `proc` must point to a valid `Proc` or be null, and no other CPU may be
+/// mutating this CPU's variables concurrently.
+pub unsafe fn sched_set_bill_proc_cpu(cpu: u32, proc: *mut core::ffi::c_void) {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return;
+    }
+    // SAFETY: `vars` points at this CPU's static storage.
+    unsafe {
+        (*vars).bill_ptr = proc;
+    }
+}
+
+/// Whether logical CPU `cpu` is idle.
+///
+/// Returns false when `cpu` is out of range (no panic).
+pub fn sched_cpu_is_idle(cpu: u32) -> bool {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return false;
+    }
+    // SAFETY: `vars` is non-null and points at a valid static `CpuLocalVars`.
+    unsafe { (*vars).cpu_is_idle.load(Ordering::Relaxed) != 0 }
+}
+
+/// Set whether logical CPU `cpu` is idle.
+///
+/// Out-of-range `cpu` is a no-op (no panic).
+///
+/// # Safety
+///
+/// No other CPU may be mutating this CPU's variables concurrently; callers hold
+/// the BKL or own this CPU.
+pub unsafe fn sched_set_cpu_idle(cpu: u32, idle: bool) {
+    let vars = cpu_vars(cpu);
+    if vars.is_null() {
+        return;
+    }
+    // SAFETY: `vars` points at this CPU's static storage.
+    unsafe {
+        (*vars)
+            .cpu_is_idle
+            .store(i32::from(idle), Ordering::Relaxed);
+    }
+}
+
+/// Get the run queue head array for the calling CPU.
+pub fn sched_run_q_head() -> *mut [*mut core::ffi::c_void; 16] {
+    sched_run_q_head_cpu(current_cpu_id())
+}
+
+/// Get the run queue tail array for the calling CPU.
 pub fn sched_run_q_tail() -> *mut [*mut core::ffi::c_void; 16] {
-    unsafe { crate::cpulocals::CPU_LOCAL_STORAGE.run_q_tail_ptr() }
+    sched_run_q_tail_cpu(current_cpu_id())
 }
 
 /// Number of scheduling priority queues (16).
@@ -212,12 +333,12 @@ pub fn sched_nr_queues() -> usize {
 
 /// Get the current process pointer (scheduler context).
 pub fn sched_current_proc() -> *mut core::ffi::c_void {
-    unsafe { crate::cpulocals::get_cpulocal_proc_ptr() }
+    sched_current_proc_cpu(current_cpu_id())
 }
 
 /// Get the billable process pointer.
 pub fn sched_bill_proc() -> *mut core::ffi::c_void {
-    unsafe { crate::cpulocals::CPU_LOCAL_STORAGE.bill_ptr() }
+    sched_bill_proc_cpu(current_cpu_id())
 }
 
 /// Set the billable process pointer.
@@ -226,7 +347,7 @@ pub fn sched_bill_proc() -> *mut core::ffi::c_void {
 ///
 /// `proc` must point to a valid `Proc` or be null.
 pub unsafe fn sched_set_bill_proc(proc: *mut core::ffi::c_void) {
-    unsafe { crate::cpulocals::CPU_LOCAL_STORAGE.set_bill_ptr(proc) }
+    unsafe { sched_set_bill_proc_cpu(current_cpu_id(), proc) }
 }
 
 /// Get the current process pointer (SMP context).
@@ -2139,5 +2260,28 @@ mod tests {
             "a leaf is the parent's frame, not the child's to release"
         );
         assert!(!freed.contains(&root), "the root is the caller's own page");
+    }
+
+    #[test]
+    fn indexed_sched_accessors_are_range_checked() {
+        assert_eq!(max_cpus(), crate::cpulocals::MAX_CPUS);
+
+        // An out-of-range logical id must not panic: reads report the empty
+        // value and setters are no-ops.
+        let bad = u32::MAX;
+        assert!(sched_run_q_head_cpu(bad).is_null());
+        assert!(sched_run_q_tail_cpu(bad).is_null());
+        assert!(sched_current_proc_cpu(bad).is_null());
+        assert!(sched_bill_proc_cpu(bad).is_null());
+        assert!(!sched_cpu_is_idle(bad));
+        // SAFETY: the id is out of range, so these do nothing.
+        unsafe {
+            sched_set_bill_proc_cpu(bad, core::ptr::null_mut());
+            sched_set_cpu_idle(bad, true);
+        }
+
+        // In-range CPUs own real static storage.
+        assert!(!sched_run_q_head_cpu(0).is_null());
+        assert!(!sched_run_q_tail_cpu(0).is_null());
     }
 }

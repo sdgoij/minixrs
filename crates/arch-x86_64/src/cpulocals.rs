@@ -1,9 +1,9 @@
 //! Per-CPU local variables — adapted from `minix/kernel/cpulocals.h`
 //!
 //! Provides per-CPU variable storage for the kernel's scheduling, idle,
-//! FPU, and TSC accounting state. Currently single-CPU only (SMP support
-//! can be added later by making `CPU_LOCAL_VARS` an array indexed by
-//! CPU ID).
+//! FPU, and TSC accounting state. Storage is one `CpuLocalVars` per logical
+//! CPU; during milestone M0 every access resolves to logical CPU 0 until the
+//! APIC-id mapping lands in M2.
 //!
 //! **x86_64 differences from i386:**
 //! - All pointers are 8 bytes (embedded idle_proc buffer sized accordingly)
@@ -17,6 +17,12 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 /// Number of scheduling priority queues.
 pub const NR_SCHED_QUEUES: usize = 16;
+
+/// Maximum number of logical CPUs with per-CPU storage.
+///
+/// The bootstrap CPU is logical 0. The hardware-id-to-logical mapping is added
+/// in milestone M2; until then `current_cpu_index` always returns 0.
+pub const MAX_CPUS: usize = 32;
 
 /// Size of the embedded `idle_proc` buffer (must be >= sizeof(Proc)).
 /// The `kernel` crate defines `Proc` and this is the arch crate, so we
@@ -112,9 +118,9 @@ impl CpuLocalVars {
 
 /// Global wrapper around per-CPU local variables.
 ///
-/// Provides atomic-once initialization and accessors. Single-CPU layout:
-/// there is one global `CpuLocalVars` instance. For SMP, this becomes an
-/// array indexed by CPU ID and accessed via `swapgs` + GS segment.
+/// Provides atomic-once initialization and accessors. The wrapper points at
+/// the calling CPU's `CpuLocalVars`; today `init` binds it to logical CPU 0,
+/// and milestone M2 rebinds it through the GS base as each CPU comes up.
 pub struct CpuLocalStorage {
     initialized: AtomicBool,
     vars: AtomicPtr<CpuLocalVars>,
@@ -384,8 +390,34 @@ impl CpuLocalVarsCell {
     }
 }
 
-/// Underlying storage for CPU local vars (lives in BSS, zeroed at boot).
-static CPU_LOCAL_VARS: CpuLocalVarsCell = CpuLocalVarsCell::new();
+/// Underlying per-CPU storage (lives in BSS, zeroed at boot). One entry per
+/// logical CPU. `CpuLocalVarsCell` is not `Copy`, so the array is built with an
+/// inline const repeat rather than a value repetition.
+static CPU_LOCAL_VARS: [CpuLocalVarsCell; MAX_CPUS] =
+    [const { CpuLocalVarsCell::new() }; MAX_CPUS];
+
+/// Logical index of the calling CPU into `CPU_LOCAL_VARS`.
+///
+/// Milestone M0 always returns 0. Milestone M2 replaces this with the
+/// APIC-id-to-logical mapping once application processors can run code.
+pub fn current_cpu_index() -> usize {
+    0
+}
+
+/// Return a pointer to the per-CPU variables for logical CPU `cpu`.
+///
+/// Returns null when `cpu` is out of range.
+///
+/// # Safety
+///
+/// The returned pointer aliases static storage. Callers must not create
+/// overlapping `&mut` references to the same CPU's variables.
+pub unsafe fn cpu_local_vars(cpu: usize) -> *mut CpuLocalVars {
+    match CPU_LOCAL_VARS.get(cpu) {
+        Some(cell) => cell.get(),
+        None => core::ptr::null_mut(),
+    }
+}
 
 /// Initialize the per-CPU local variables.
 ///
@@ -395,11 +427,35 @@ static CPU_LOCAL_VARS: CpuLocalVarsCell = CpuLocalVarsCell::new();
 ///
 /// Must be called exactly once on the BSP.
 pub unsafe fn init_cpulocals() {
-    // Storage must outlive all accessors — it's a static, so it does.
-    let vars = CPU_LOCAL_VARS.get();
+    // CPU 0 is the boot CPU; its storage backs the current-CPU accessors until
+    // the logical-id mapping lands in M2. The static outlives all accessors.
+    let vars0 = CPU_LOCAL_VARS[0].get();
     // SAFETY: Called exactly once on the BSP per safety contract.
     unsafe {
-        CPU_LOCAL_STORAGE.init(vars);
+        CPU_LOCAL_STORAGE.init(vars0);
+    }
+
+    // Reset the per-CPU fields every CPU can touch. The storage is in BSS and
+    // already zeroed at boot, but a re-init must not inherit values from a
+    // previous use. The atomic flags are cleared so a stale idle state from an
+    // earlier boot image cannot leak into the scheduler.
+    for cpu in 0..MAX_CPUS {
+        // SAFETY: `cpu` is in range, so the pointer is a valid static entry.
+        let vars = unsafe { cpu_local_vars(cpu) };
+        if vars.is_null() {
+            continue;
+        }
+        // SAFETY: `vars` is non-null and points at this CPU's static storage.
+        unsafe {
+            (*vars).proc_ptr = core::ptr::null_mut();
+            (*vars).bill_ptr = core::ptr::null_mut();
+            (*vars).run_q_head = [core::ptr::null_mut(); NR_SCHED_QUEUES];
+            (*vars).run_q_tail = [core::ptr::null_mut(); NR_SCHED_QUEUES];
+            (*vars).cpu_is_idle.store(0, Ordering::Relaxed);
+            (*vars)
+                .idle_interrupted
+                .store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -409,8 +465,13 @@ pub unsafe fn init_cpulocals() {
 ///
 /// `proc` should point to a valid `Proc` or be null.
 pub unsafe fn release_fpu(proc: *mut core::ffi::c_void) {
+    // SAFETY: the current-CPU index is always in range, so the pointer is valid.
+    let vars = unsafe { cpu_local_vars(current_cpu_index()) };
+    if vars.is_null() {
+        return;
+    }
+    // SAFETY: `vars` points at the current CPU's static storage.
     unsafe {
-        let vars = CPU_LOCAL_VARS.get();
         let owner = (*vars).fpu_owner;
         if owner == proc {
             (*vars).fpu_owner = core::ptr::null_mut();
@@ -684,6 +745,70 @@ mod tests {
             init_cpulocals();
             let mock = 0xDEAD as *mut core::ffi::c_void;
             set_cpulocal_proc_ptr(mock);
+            assert_eq!(get_cpulocal_proc_ptr(), mock);
+
+            // Reset for other tests.
+            set_cpulocal_proc_ptr(core::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn test_max_cpus_value() {
+        assert_eq!(MAX_CPUS, 32);
+    }
+
+    #[test]
+    fn test_cpu_local_vars_distinct_and_non_null() {
+        unsafe {
+            let cpu0 = cpu_local_vars(0);
+            let cpu1 = cpu_local_vars(1);
+            assert!(!cpu0.is_null(), "CPU 0 storage must exist");
+            assert!(!cpu1.is_null(), "CPU 1 storage must exist");
+            assert_ne!(cpu0, cpu1, "each CPU gets its own storage");
+        }
+    }
+
+    #[test]
+    fn test_cpu_local_vars_out_of_range_is_null() {
+        unsafe {
+            assert!(cpu_local_vars(MAX_CPUS).is_null());
+            assert!(cpu_local_vars(MAX_CPUS + 1).is_null());
+        }
+    }
+
+    #[test]
+    fn test_cpu_local_vars_independent() {
+        unsafe {
+            // Reset any state a sibling test left behind before asserting.
+            init_cpulocals();
+            let cpu0 = cpu_local_vars(0);
+            let cpu1 = cpu_local_vars(1);
+            assert!(!cpu0.is_null() && !cpu1.is_null());
+
+            // Write through CPU 1 only.
+            (*cpu1).run_q_head[0] = 0x1234 as *mut core::ffi::c_void;
+            (*cpu1).proc_ptr = 0x5678 as *mut core::ffi::c_void;
+
+            // CPU 0 must be untouched.
+            assert!((*cpu0).run_q_head[0].is_null());
+            assert!((*cpu0).proc_ptr.is_null());
+
+            // Leave CPU 1 clean for other tests.
+            (*cpu1).run_q_head[0] = core::ptr::null_mut();
+            (*cpu1).proc_ptr = core::ptr::null_mut();
+        }
+    }
+
+    #[test]
+    fn test_current_cpu_accessors_use_cpu_zero() {
+        unsafe {
+            init_cpulocals();
+            let cpu0 = cpu_local_vars(0);
+            assert!(!cpu0.is_null());
+
+            let mock = 0xC0FFEE as *mut core::ffi::c_void;
+            set_cpulocal_proc_ptr(mock);
+            assert_eq!((*cpu0).proc_ptr, mock);
             assert_eq!(get_cpulocal_proc_ptr(), mock);
 
             // Reset for other tests.

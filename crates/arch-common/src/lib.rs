@@ -13,6 +13,7 @@ pub mod fdt;
 pub mod ipc;
 pub mod ipcconst;
 pub mod safecopies;
+pub mod spinlock;
 pub mod sys_config;
 pub mod types;
 pub mod vm;

@@ -3,25 +3,35 @@
 //! Multi-level priority queue scheduling with 16 priority levels,
 //! quantum-based preemption, and user-space scheduler notification.
 //!
-//! **Single-CPU implementation.** Run queues live in cpulocals storage,
-//! accessed through `CPU_LOCAL_STORAGE`'s `run_q_head_ptr`/`run_q_tail_ptr`.
+//! Run queues are per-CPU. Queue operations route to `rp->p_cpu`'s queues; only
+//! the current CPU is scheduled today, and every process still has `p_cpu == 0`.
 
 use core::sync::atomic::Ordering;
 
 use crate::proc::*;
 
-// Helpers: cast cpulocals run queue pointers to *mut Proc array
+// Helpers: cast per-CPU run queue pointers to *mut Proc array
 
 type RunQArray = [*mut Proc; NR_SCHED_QUEUES];
 
-/// Get a pointer to the run_q_head array as `*mut [*mut Proc; 16]`.
-unsafe fn run_q_head_array() -> *mut RunQArray {
-    crate::hal::sched_run_q_head() as *mut RunQArray
+/// Get a pointer to `cpu`'s run_q_head array as `*mut [*mut Proc; 16]`.
+unsafe fn run_q_head_array_for(cpu: u32) -> *mut RunQArray {
+    crate::hal::sched_run_q_head_cpu(cpu) as *mut RunQArray
 }
 
-/// Get a pointer to the run_q_tail array as `*mut [*mut Proc; 16]`.
+/// Get a pointer to `cpu`'s run_q_tail array as `*mut [*mut Proc; 16]`.
+unsafe fn run_q_tail_array_for(cpu: u32) -> *mut RunQArray {
+    crate::hal::sched_run_q_tail_cpu(cpu) as *mut RunQArray
+}
+
+/// Get a pointer to the current CPU's run_q_head array as `*mut [*mut Proc; 16]`.
+unsafe fn run_q_head_array() -> *mut RunQArray {
+    run_q_head_array_for(crate::hal::current_cpu_id())
+}
+
+/// Get a pointer to the current CPU's run_q_tail array as `*mut [*mut Proc; 16]`.
 unsafe fn run_q_tail_array() -> *mut RunQArray {
-    crate::hal::sched_run_q_tail() as *mut RunQArray
+    run_q_tail_array_for(crate::hal::current_cpu_id())
 }
 
 /// Get current process pointer cast to *mut Proc.
@@ -49,8 +59,17 @@ pub unsafe fn enqueue(rp: *mut Proc) {
         let q = (*rp).p_priority as usize;
         assert!(q < NR_SCHED_QUEUES);
 
-        let head = run_q_head_array();
-        let tail = run_q_tail_array();
+        let cpu = (*rp).p_cpu;
+        let max_cpus = crate::hal::max_cpus();
+        assert!(
+            (cpu as usize) < max_cpus,
+            "p_cpu {} out of range (max_cpus {})",
+            cpu,
+            max_cpus
+        );
+
+        let head = run_q_head_array_for(cpu);
+        let tail = run_q_tail_array_for(cpu);
 
         if (*head)[q].is_null() {
             // Empty queue — create new
@@ -63,24 +82,27 @@ pub unsafe fn enqueue(rp: *mut Proc) {
             (*tail)[q] = rp;
             (*rp).p_nextready = core::ptr::null_mut();
         }
-        // Check preemption
-        let current = current_proc();
-        if !current.is_null() {
-            let cur_priority = (*current).p_priority;
-            let rp_priority = (*rp).p_priority;
-            if rp_priority < cur_priority {
-                // rp has higher priority (lower number = higher priority)
-                if !(*current).p_priv.is_null() {
-                    let flags = (*(*current).p_priv).s_flags;
-                    if flags.contains(crate::r#priv::PrivFlags::PREEMPTIBLE) {
-                        // Mark current as preempted
-                        let rts_flag = RtsFlags::PREEMPTED;
-                        let old_flags = (*current).p_rts_flags.load(Ordering::Relaxed);
-                        (*current)
-                            .p_rts_flags
-                            .store(old_flags | rts_flag.bits(), Ordering::Relaxed);
-                        if old_flags == 0 && !(*current).is_runnable() {
-                            dequeue(current);
+        // Preemption only applies when `rp` is queued on this CPU: a process
+        // waking on another CPU cannot preempt the one running here.
+        if cpu == crate::hal::current_cpu_id() {
+            let current = current_proc();
+            if !current.is_null() {
+                let cur_priority = (*current).p_priority;
+                let rp_priority = (*rp).p_priority;
+                if rp_priority < cur_priority {
+                    // rp has higher priority (lower number = higher priority)
+                    if !(*current).p_priv.is_null() {
+                        let flags = (*(*current).p_priv).s_flags;
+                        if flags.contains(crate::r#priv::PrivFlags::PREEMPTIBLE) {
+                            // Mark current as preempted
+                            let rts_flag = RtsFlags::PREEMPTED;
+                            let old_flags = (*current).p_rts_flags.load(Ordering::Relaxed);
+                            (*current)
+                                .p_rts_flags
+                                .store(old_flags | rts_flag.bits(), Ordering::Relaxed);
+                            if old_flags == 0 && !(*current).is_runnable() {
+                                dequeue(current);
+                            }
                         }
                     }
                 }
@@ -100,8 +122,17 @@ pub unsafe fn remove_from_queue(rp: *mut Proc) {
         let q = (*rp).p_priority as usize;
         assert!(q < NR_SCHED_QUEUES);
 
-        let head = run_q_head_array();
-        let tail = run_q_tail_array();
+        let cpu = (*rp).p_cpu;
+        let max_cpus = crate::hal::max_cpus();
+        assert!(
+            (cpu as usize) < max_cpus,
+            "p_cpu {} out of range (max_cpus {})",
+            cpu,
+            max_cpus
+        );
+
+        let head = run_q_head_array_for(cpu);
+        let tail = run_q_tail_array_for(cpu);
 
         let mut prev: *mut Proc = core::ptr::null_mut();
         let mut curr = (*head)[q];
@@ -143,8 +174,17 @@ pub unsafe fn enqueue_head(rp: *mut Proc) {
         let q = (*rp).p_priority as usize;
         assert!(q < NR_SCHED_QUEUES);
 
-        let head = run_q_head_array();
-        let tail = run_q_tail_array();
+        let cpu = (*rp).p_cpu;
+        let max_cpus = crate::hal::max_cpus();
+        assert!(
+            (cpu as usize) < max_cpus,
+            "p_cpu {} out of range (max_cpus {})",
+            cpu,
+            max_cpus
+        );
+
+        let head = run_q_head_array_for(cpu);
+        let tail = run_q_tail_array_for(cpu);
 
         if (*head)[q].is_null() {
             // Empty queue
@@ -180,8 +220,17 @@ pub unsafe fn dequeue(rp: *mut Proc) {
         let q = (*rp).p_priority as usize;
         assert!(q < NR_SCHED_QUEUES);
 
-        let head = run_q_head_array();
-        let tail = run_q_tail_array();
+        let cpu = (*rp).p_cpu;
+        let max_cpus = crate::hal::max_cpus();
+        assert!(
+            (cpu as usize) < max_cpus,
+            "p_cpu {} out of range (max_cpus {})",
+            cpu,
+            max_cpus
+        );
+
+        let head = run_q_head_array_for(cpu);
+        let tail = run_q_tail_array_for(cpu);
 
         // Walk the linked list starting from head
         let mut prev: *mut Proc = core::ptr::null_mut();
@@ -515,16 +564,23 @@ mod tests {
         }
     }
 
-    /// Helper: clear all run queues for test isolation
+    /// Helper: clear all run queues for test isolation.
     /// Must be called after init_cpulocals() (done by make_test_proc).
     unsafe fn clear_run_queues() {
         unsafe {
             crate::hal::init_cpulocals();
-            let head = run_q_head_array();
-            let tail = run_q_tail_array();
-            for q in 0..NR_SCHED_QUEUES {
-                (*head)[q] = core::ptr::null_mut();
-                (*tail)[q] = core::ptr::null_mut();
+            // Clear every CPU's storage: a test that leaves a process on a
+            // remote CPU must not leak it into the next test.
+            for cpu in 0..crate::hal::max_cpus() {
+                let head = run_q_head_array_for(cpu as u32);
+                let tail = run_q_tail_array_for(cpu as u32);
+                if head.is_null() || tail.is_null() {
+                    continue;
+                }
+                for q in 0..NR_SCHED_QUEUES {
+                    (*head)[q] = core::ptr::null_mut();
+                    (*tail)[q] = core::ptr::null_mut();
+                }
             }
         }
     }
@@ -541,6 +597,7 @@ mod tests {
                 (*rp).p_priority = priority;
                 (*rp).p_cpu_time_left = 1000;
                 (*rp).p_nextready = core::ptr::null_mut();
+                (*rp).p_cpu = 0;
                 (*rp).p_magic = PMAGIC;
             }
             rp
@@ -980,6 +1037,56 @@ mod tests {
                 cur = (*cur).p_nextready;
             }
             assert_eq!(count, 2, "each proc linked exactly once");
+        }
+    }
+
+    #[test]
+    fn test_enqueue_honours_p_cpu() {
+        unsafe {
+            let _lock = SchedTestLock::acquire();
+            proc_init();
+            clear_run_queues();
+
+            let rp = make_test_proc(0, 5);
+            assert!(!rp.is_null(), "proc_addr(0) must return a proc");
+            let q = 5usize;
+
+            // Route this process to CPU 1 while the test itself runs on CPU 0.
+            (*rp).p_cpu = 1;
+
+            enqueue(rp);
+
+            let head0 = crate::hal::sched_run_q_head_cpu(0) as *mut RunQArray;
+            let head1 = crate::hal::sched_run_q_head_cpu(1) as *mut RunQArray;
+            assert!(!head0.is_null(), "hal returned a null run-q head for CPU 0");
+            assert!(!head1.is_null(), "hal returned a null run-q head for CPU 1");
+
+            assert!(
+                (*head0)[q].is_null(),
+                "CPU 0's queue must stay empty when p_cpu is 1"
+            );
+            assert_eq!(
+                (*head1)[q], rp,
+                "enqueue must place the process on CPU 1's queue"
+            );
+
+            // The only runnable process sits on CPU 1, so this CPU (0) has
+            // nothing to run.
+            assert!(pick_proc().is_none());
+
+            // dequeue routes by `p_cpu`, not the calling CPU.
+            (*rp)
+                .p_rts_flags
+                .store(RtsFlags::SLOT_FREE.bits(), Ordering::Relaxed);
+            dequeue(rp);
+            assert!(
+                (*head1)[q].is_null(),
+                "dequeue must remove the process from CPU 1's queue"
+            );
+
+            // Leave no state behind for the next test.
+            (*rp).p_cpu = 0;
+            (*rp).p_nextready = core::ptr::null_mut();
         }
     }
 }

@@ -1160,14 +1160,27 @@ pub unsafe fn init_cpulocals() {
     }
 }
 
-/// Get the run queue head pointer array.
-pub fn sched_run_q_head() -> *mut [*mut core::ffi::c_void; 16] {
-    crate::cpulocals::run_q_head_ptr()
+/// Maximum number of CPUs with per-CPU storage.
+pub fn max_cpus() -> usize {
+    crate::cpulocals::MAX_CPUS
 }
 
-/// Get the run queue tail pointer array.
+/// Logical id of the calling CPU.
+///
+/// Milestone M3 replaces the constant mapping with the `mhartid` to logical id
+/// lookup.
+pub fn current_cpu_id() -> u32 {
+    crate::cpulocals::current_cpu_index() as u32
+}
+
+/// Get the run queue head pointer array for the calling CPU.
+pub fn sched_run_q_head() -> *mut [*mut core::ffi::c_void; 16] {
+    sched_run_q_head_cpu(current_cpu_id())
+}
+
+/// Get the run queue tail pointer array for the calling CPU.
 pub fn sched_run_q_tail() -> *mut [*mut core::ffi::c_void; 16] {
-    crate::cpulocals::run_q_tail_ptr()
+    sched_run_q_tail_cpu(current_cpu_id())
 }
 
 /// Number of scheduling priority queues.
@@ -1177,21 +1190,100 @@ pub fn sched_nr_queues() -> usize {
 
 /// Get the current process pointer (scheduler context).
 pub fn sched_current_proc() -> *mut core::ffi::c_void {
-    crate::cpulocals::current_proc() as *mut core::ffi::c_void
+    sched_current_proc_cpu(current_cpu_id())
 }
 
-/// Get the billable process pointer.
+/// Get the billable process pointer for the calling CPU.
 pub fn sched_bill_proc() -> *mut core::ffi::c_void {
-    crate::cpulocals::bill_proc() as *mut core::ffi::c_void
+    sched_bill_proc_cpu(current_cpu_id())
 }
 
-/// Set the billable process pointer.
+/// Set the billable process pointer for the calling CPU.
 ///
 /// # Safety
 ///
 /// Must be called from a scheduler context where the pointer is valid.
 pub unsafe fn sched_set_bill_proc(proc: *mut core::ffi::c_void) {
-    unsafe { crate::cpulocals::set_bill_proc(proc as u64) }
+    unsafe {
+        sched_set_bill_proc_cpu(current_cpu_id(), proc);
+    }
+}
+
+/// Run-queue head array for `cpu`, or null when `cpu` is out of range.
+pub fn sched_run_q_head_cpu(cpu: u32) -> *mut [*mut core::ffi::c_void; 16] {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::addr_of_mut!((*storage).run_q_head) }
+}
+
+/// Run-queue tail array for `cpu`, or null when `cpu` is out of range.
+pub fn sched_run_q_tail_cpu(cpu: u32) -> *mut [*mut core::ffi::c_void; 16] {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { core::ptr::addr_of_mut!((*storage).run_q_tail) }
+}
+
+/// Current process of `cpu`, or null when `cpu` is out of range.
+pub fn sched_current_proc_cpu(cpu: u32) -> *mut core::ffi::c_void {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { (*storage).current_proc as *mut core::ffi::c_void }
+}
+
+/// Billable process of `cpu`, or null when `cpu` is out of range.
+pub fn sched_bill_proc_cpu(cpu: u32) -> *mut core::ffi::c_void {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe { (*storage).bill_proc as *mut core::ffi::c_void }
+}
+
+/// Set the billable process of `cpu`; out of range is a no-op.
+///
+/// # Safety
+///
+/// `proc` must point to a valid `Proc` or be null.
+pub unsafe fn sched_set_bill_proc_cpu(cpu: u32, proc: *mut core::ffi::c_void) {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return;
+    }
+    unsafe {
+        core::ptr::write_volatile(&raw mut (*storage).bill_proc, proc as u64);
+    }
+}
+
+/// Whether `cpu` is in its idle loop; false when `cpu` is out of range.
+pub fn sched_cpu_is_idle(cpu: u32) -> bool {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return false;
+    }
+    unsafe { (*storage).cpu_is_idle.load(Ordering::Relaxed) != 0 }
+}
+
+/// Set the idle flag of `cpu`; out of range is a no-op.
+///
+/// # Safety
+///
+/// Caller must ensure no concurrent non-atomic access to the flag.
+pub unsafe fn sched_set_cpu_idle(cpu: u32, idle: bool) {
+    let storage = unsafe { crate::cpulocals::percpu(cpu as usize) };
+    if storage.is_null() {
+        return;
+    }
+    unsafe {
+        (*storage)
+            .cpu_is_idle
+            .store(u32::from(idle), Ordering::Relaxed);
+    }
 }
 
 /// Get the current process pointer (SMP context).
