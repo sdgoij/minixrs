@@ -2,7 +2,8 @@
 //!
 //! Manages the monotonic and realtime clocks, watchdog timer queue, per-process
 //! virtual timers, and load-average accounting. The timer interrupt handler
-//! (`timer_int_handler`) is called on every clock tick on the BSP.
+//! (`timer_int_handler`) runs on every CPU, but only the BSP advances global
+//! time; see `timer_tick`.
 
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, Ordering};
 
@@ -297,44 +298,23 @@ unsafe fn load_update() {
     }
 }
 
-// Timer interrupt handler
+// Timer interrupt handling
 
-/// Timer interrupt handler — called on every clock tick on the BSP.
+/// Per-CPU half of a clock tick.
 ///
-/// Updates monotonic/realtime clocks, process accounting, virtual timers,
-/// and checks for expired watchdog timers.
+/// Accounts the current process and the process it bills, and advances the
+/// process's virtual and profile timers. Every CPU runs this so each one charges
+/// its own current process; it touches no global time state.
 ///
 /// # Safety
 ///
 /// Must only be called from the timer interrupt context.
-pub unsafe fn timer_int_handler() {
+unsafe fn clock_tick_cpu() {
     unsafe {
         // Call context_stop for the current process (currently no-op).
         let p = crate::hal::sched_current_proc() as *mut Proc;
         if !p.is_null() {
             context_stop(p);
-        }
-
-        let mono = MONOTONIC.fetch_add(1, Ordering::Relaxed) + 1;
-
-        // The boot-progress watch counts ticks rather than wall time: what it is built to catch is a
-        // system that has stopped, so finite against infinite is the whole distinction and the
-        // deadline's exact value does not matter. Inert unless a boot-test build armed it.
-        crate::bootwatch::tick(mono);
-
-        // Limit adjtime changes to every other tick.
-        let delta = ADJTIME_DELTA.load(Ordering::Relaxed);
-        if delta != 0 && (mono & 0x1) != 0 {
-            if delta > 0 {
-                REALTIME.fetch_add(2, Ordering::Relaxed);
-                ADJTIME_DELTA.store(delta - 1, Ordering::Relaxed);
-            } else {
-                // Negative adjtime: don't increment this tick.
-                // (delta is negative, so adding 1 brings it closer to 0)
-                ADJTIME_DELTA.store(delta + 1, Ordering::Relaxed);
-            }
-        } else {
-            REALTIME.fetch_add(1, Ordering::Relaxed);
         }
 
         let billp = crate::hal::sched_bill_proc() as *mut Proc;
@@ -379,8 +359,40 @@ pub unsafe fn timer_int_handler() {
                 vtimer_check(billp);
             }
         }
+    }
+}
 
-        load_update();
+/// Global half of a clock tick, run on the BSP only.
+///
+/// `mono` is the monotonic time this tick advanced to. Advances realtime,
+/// updates the boot watchdog, and expires the clock timer queue. A second CPU
+/// running this would repeat the work and make global time advance faster than
+/// the wall clock.
+///
+/// # Safety
+///
+/// Must only be called from the timer interrupt context on the BSP.
+unsafe fn clock_tick_global(mono: u64) {
+    unsafe {
+        // The boot-progress watch counts ticks rather than wall time: what it is built to catch is a
+        // system that has stopped, so finite against infinite is the whole distinction and the
+        // deadline's exact value does not matter. Inert unless a boot-test build armed it.
+        crate::bootwatch::tick(mono);
+
+        // Limit adjtime changes to every other tick.
+        let delta = ADJTIME_DELTA.load(Ordering::Relaxed);
+        if delta != 0 && (mono & 0x1) != 0 {
+            if delta > 0 {
+                REALTIME.fetch_add(2, Ordering::Relaxed);
+                ADJTIME_DELTA.store(delta - 1, Ordering::Relaxed);
+            } else {
+                // Negative adjtime: don't increment this tick.
+                // (delta is negative, so adding 1 brings it closer to 0)
+                ADJTIME_DELTA.store(delta + 1, Ordering::Relaxed);
+            }
+        } else {
+            REALTIME.fetch_add(1, Ordering::Relaxed);
+        }
 
         if NEXT_TIMEOUT.load(Ordering::Relaxed) <= mono {
             let timers = CLOCK_TIMERS.as_ptr();
@@ -396,6 +408,44 @@ pub unsafe fn timer_int_handler() {
             );
         }
     }
+}
+
+/// Advance the clock for logical CPU `cpu`.
+///
+/// Only the BSP advances monotonic and realtime time, the boot watchdog and the
+/// clock timer queue; otherwise a second CPU would repeat that work on every
+/// tick and time would run N times faster. Every CPU still accounts for its own
+/// current process and samples the load.
+///
+/// # Safety
+///
+/// Must only be called from the timer interrupt context.
+unsafe fn timer_tick(cpu: u32) {
+    let is_bsp = cpu == crate::smp::bsp_cpu_id();
+
+    unsafe {
+        clock_tick_cpu();
+
+        if is_bsp {
+            let mono = MONOTONIC.fetch_add(1, Ordering::Relaxed) + 1;
+            clock_tick_global(mono);
+        }
+
+        load_update();
+    }
+}
+
+/// Timer interrupt handler, called on every clock tick on every CPU.
+///
+/// Reads the calling CPU and delegates to [`timer_tick`], which separates the
+/// per-CPU accounting from the BSP-only global time update.
+///
+/// # Safety
+///
+/// Must only be called from the timer interrupt context.
+pub unsafe fn timer_int_handler() {
+    let cpu = crate::hal::current_cpu_id();
+    timer_tick(cpu);
 }
 
 // Time conversion utilities
@@ -782,5 +832,43 @@ mod tests {
         let prev = MONOTONIC.fetch_add(1, Ordering::Relaxed);
         assert_eq!(prev, 0);
         assert_eq!(get_monotonic(), 1);
+    }
+
+    /// A non-BSP tick must not advance global time.
+    ///
+    /// Once a second CPU runs it takes timer interrupts too; if each of them
+    /// advanced monotonic and realtime, time would run faster the more CPUs are
+    /// online. Only the BSP tick may move the global counters, while every CPU
+    /// still accounts for its own current process and samples the load.
+    #[test]
+    fn test_non_bsp_tick_does_not_advance_global_time() {
+        unsafe {
+            // The clock tests share global state, so save everything this test
+            // touches and put it back before returning.
+            let saved_mono = MONOTONIC.load(Ordering::Relaxed);
+            let saved_rt = REALTIME.load(Ordering::Relaxed);
+            let saved_next = NEXT_TIMEOUT.load(Ordering::Relaxed);
+            let saved_timers = CLOCK_TIMERS.load(Ordering::Relaxed);
+            let saved_bsp = crate::smp::BSP_CPU_ID.load(Ordering::Relaxed);
+            let saved_load = core::ptr::read(LOADINFO.get());
+
+            crate::smp::BSP_CPU_ID.store(0, Ordering::Relaxed);
+
+            // CPU 1 is not the BSP: neither global counter may move.
+            timer_tick(1);
+            assert_eq!(MONOTONIC.load(Ordering::Relaxed), saved_mono);
+            assert_eq!(REALTIME.load(Ordering::Relaxed), saved_rt);
+
+            // The BSP tick still advances monotonic time.
+            timer_tick(0);
+            assert!(MONOTONIC.load(Ordering::Relaxed) > saved_mono);
+
+            MONOTONIC.store(saved_mono, Ordering::Relaxed);
+            REALTIME.store(saved_rt, Ordering::Relaxed);
+            NEXT_TIMEOUT.store(saved_next, Ordering::Relaxed);
+            CLOCK_TIMERS.store(saved_timers, Ordering::Relaxed);
+            crate::smp::BSP_CPU_ID.store(saved_bsp, Ordering::Relaxed);
+            core::ptr::write(LOADINFO.get(), saved_load);
+        }
     }
 }

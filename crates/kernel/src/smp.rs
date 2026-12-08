@@ -114,16 +114,61 @@ static AP_CPUS_BOOTED: AtomicU32 = AtomicU32::new(0);
 
 /// Get the current CPU's logical ID.
 ///
-/// In single-CPU mode (default) always returns 0. When SMP is enabled,
-/// this reads from per-CPU local storage.
+/// This is the logical index used for `CPUS`, the run queues and `p_cpu`, and
+/// is what the arch HAL reports through `current_cpu_id()`. It is not the
+/// hardware ID (APIC ID, MPIDR or hart ID); the arch layer keeps that for
+/// discovery and for `/proc/cpuinfo`.
 ///
 /// # Safety
 ///
-/// In single-CPU mode this is trivially safe. In SMP mode the per-CPU
-/// storage must be initialized.
+/// The per-CPU storage must be initialized. That holds for the BSP once the
+/// HAL has started, and for an AP once its arch entry has set its own id.
 #[inline]
 pub unsafe fn cpu_id() -> u32 {
-    crate::hal::cpu_id()
+    crate::hal::current_cpu_id()
+}
+
+/// The logical ID of the bootstrap processor.
+#[inline]
+pub fn bsp_cpu_id() -> u32 {
+    BSP_CPU_ID.load(Ordering::Relaxed)
+}
+
+/// Whether the calling CPU is the bootstrap processor.
+#[inline]
+pub fn cpu_is_bsp() -> bool {
+    // SAFETY: the logical CPU identity is available once the HAL has started,
+    // which is a precondition for every caller in this milestone.
+    let id = unsafe { cpu_id() };
+    id == bsp_cpu_id()
+}
+
+/// Whether `cpu` has reached `CPU_IS_READY`.
+///
+/// Returns false for an index outside `CPUS` rather than panicking.
+#[inline]
+pub fn cpu_is_ready(cpu: u32) -> bool {
+    match CPUS.get(cpu as usize) {
+        Some(info) => info.flags.load(Ordering::Relaxed) & CPU_IS_READY != 0,
+        None => false,
+    }
+}
+
+/// Number of CPUs discovered by the arch layer.
+///
+/// Until AP bring-up lands this is 1, set by [`smp_init`].
+#[inline]
+pub fn cpu_count() -> u32 {
+    NCPUS.load(Ordering::Relaxed)
+}
+
+/// Number of discovered CPUs that have reached `CPU_IS_READY`.
+#[inline]
+pub fn online_cpu_count() -> u32 {
+    CPUS.iter()
+        .take(cpu_count() as usize)
+        .filter(|info| info.flags.load(Ordering::Relaxed) & CPU_IS_READY != 0)
+        .count() as u32
 }
 
 // AP boot tracking
@@ -135,6 +180,11 @@ pub unsafe fn cpu_id() -> u32 {
 /// Must be called on the BSP while holding the BKL.
 pub unsafe fn wait_for_aps_to_finish_booting() {
     let n = NCPUS.load(Ordering::Relaxed);
+    if n <= 1 {
+        // No APs were started; nothing to wait for, and `n - 1` would be a
+        // meaningless bound below one CPU.
+        return;
+    }
     // Count CPUs that are ready
     let mut ready = 0u32;
     for cpu in CPUS.iter().take(n as usize) {
@@ -167,6 +217,66 @@ pub unsafe fn ap_boot_finished(_cpu: u32) {
         AP_CPUS_BOOTED.load(Ordering::Relaxed).wrapping_add(1),
         Ordering::Relaxed,
     );
+}
+
+// SMP initialisation
+
+/// Errors from [`smp_init`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmpError {
+    /// The architecture reported no usable CPUs.
+    NoCpus,
+    /// The architecture reported more CPUs than `CONFIG_MAX_CPUS` can store.
+    TooManyCpus,
+    /// The logical id of the current (bootstrap) CPU is outside the discovered
+    /// range.
+    BspOutOfRange,
+}
+
+/// Initialise the generic SMP core for the CPUs the arch layer discovered.
+///
+/// This milestone sets up the single-CPU skeleton only: it records the logical
+/// BSP id, marks it ready, and publishes the counts. Starting APs, the IPI
+/// paths, the BKL and the clock split are later chunks; see the tracker in
+/// `.notes/smp_workplan.md`.
+///
+/// # Safety
+///
+/// Mutates kernel globals. Must be called once from the BSP during boot,
+/// before any other CPU is started.
+pub unsafe fn smp_init() -> Result<u32, SmpError> {
+    let max = crate::hal::max_cpus();
+    if max == 0 {
+        return Err(SmpError::NoCpus);
+    }
+    // This is the guard that keeps later arch code from overrunning `CPUS`.
+    if max > CONFIG_MAX_CPUS {
+        return Err(SmpError::TooManyCpus);
+    }
+
+    let bsp = crate::hal::current_cpu_id();
+    if bsp as usize >= max {
+        return Err(SmpError::BspOutOfRange);
+    }
+
+    for cpu in CPUS.iter() {
+        cpu.flags.store(0, Ordering::Relaxed);
+    }
+    AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+    NCPUS.store(1, Ordering::Relaxed);
+    BSP_CPU_ID.store(bsp, Ordering::Relaxed);
+    // `bsp < max <= CONFIG_MAX_CPUS`, so this index is in bounds.
+    CPUS[bsp as usize]
+        .flags
+        .store(CPU_IS_READY, Ordering::Relaxed);
+
+    let machine = crate::glo::MACHINE.get();
+    unsafe {
+        (*machine).processors_count = 1;
+        (*machine).bsp_id = bsp;
+    }
+
+    Ok(1)
 }
 
 // IPI handlers
@@ -435,16 +545,75 @@ mod tests {
     }
 
     #[test]
-    fn test_cpu_id_returns_zero() {
+    fn test_cpu_id_is_logical() {
         unsafe {
-            // On RISC-V, cpu_id reads mhartid. BSP hartid is typically 0
-            // but can differ on some platforms, so assert it's a valid ID.
+            // `cpu_id` reports the logical id from the arch HAL, not the
+            // hardware id, so it must match `current_cpu_id` exactly.
             let id = cpu_id();
+            assert_eq!(id, crate::hal::current_cpu_id());
             assert!(
                 (id as usize) < CONFIG_MAX_CPUS,
                 "cpu_id {} out of range",
                 id
             );
+        }
+    }
+
+    #[test]
+    fn test_cpu_is_ready_out_of_range_is_false() {
+        assert!(!cpu_is_ready(CONFIG_MAX_CPUS as u32));
+        assert!(!cpu_is_ready(u32::MAX));
+    }
+
+    #[test]
+    fn test_wait_for_aps_one_cpu_returns() {
+        let saved_ncpus = NCPUS.load(Ordering::Relaxed);
+        let saved_booted = AP_CPUS_BOOTED.load(Ordering::Relaxed);
+        NCPUS.store(1, Ordering::Relaxed);
+        AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+        // SAFETY: single CPU, and this test only touches the SMP globals.
+        unsafe { wait_for_aps_to_finish_booting() };
+        NCPUS.store(saved_ncpus, Ordering::Relaxed);
+        AP_CPUS_BOOTED.store(saved_booted, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_smp_init_single_cpu() {
+        // Reset through safe atomics so the assertions below cannot be satisfied
+        // by leftover state from a sibling test.
+        for cpu in CPUS.iter() {
+            cpu.flags.store(0, Ordering::Relaxed);
+        }
+        NCPUS.store(1, Ordering::Relaxed);
+        BSP_CPU_ID.store(0, Ordering::Relaxed);
+        AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+
+        let bsp = crate::hal::current_cpu_id();
+        // SAFETY: single-threaded host test; no APs exist and only this test
+        // touches the globals at a time.
+        let result = unsafe { smp_init() };
+        assert_eq!(result, Ok(1));
+        assert_eq!(cpu_count(), 1);
+        assert_eq!(bsp_cpu_id(), bsp);
+        assert!(cpu_is_ready(0));
+        assert!(!cpu_is_ready(1));
+        assert_eq!(online_cpu_count(), 1);
+
+        let machine = crate::glo::MACHINE.get();
+        assert_eq!(unsafe { (*machine).processors_count }, 1);
+        assert_eq!(unsafe { (*machine).bsp_id }, bsp);
+
+        // Restore the defaults the other tests expect; the module's tests share
+        // this global state and run single-threaded in an unspecified order.
+        unsafe {
+            for cpu in CPUS.iter() {
+                cpu.flags.store(0, Ordering::Relaxed);
+            }
+            NCPUS.store(1, Ordering::Relaxed);
+            BSP_CPU_ID.store(0, Ordering::Relaxed);
+            AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+            (*machine).processors_count = 1;
+            (*machine).bsp_id = 0;
         }
     }
 

@@ -40,10 +40,10 @@ the workspace gate after each wave.
 | SMP-004 | M0 | `sim`/`wasm32`: per-CPU storage array, indexed HAL accessors, test seam | `crates/arch-sim/src/hal.rs` (wasm re-exports sim) | none | done |
 | SMP-005 | M0 | Shared ticket `Spinlock` in `arch-common`, x86 wiring | `crates/arch-common/src/spinlock.rs` (new), `crates/arch-common/src/lib.rs`, `crates/arch-x86_64/src/spinlock.rs` | none | done |
 | SMP-006 | M0 | `sched.rs` uses `p_cpu` and indexed accessors; queue-routing test | `crates/kernel/src/sched.rs` | SMP-001..004 | done |
-| SMP-007 | M1 | CPU topology structs, `smp_init` skeleton, one-CPU discovery | `crates/kernel/src/smp.rs` | SMP-006 | implemented, pending validation |
-| SMP-008 | M1 | BKL entry/exit placement in the generic entry paths | `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs` | SMP-007 | queued |
-| SMP-009 | M1 | Split clock tick into global (BSP) and per-CPU layers | `crates/kernel/src/clock.rs` | SMP-007 | queued |
-| SMP-010 | M1 | Idle loop and per-CPU idle proc (generic plus sim) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, `crates/arch-sim/src/hal.rs` | SMP-009 | queued |
+| SMP-007 | M1 | CPU topology structs, `smp_init` skeleton, one-CPU discovery | `crates/kernel/src/smp.rs` | SMP-006 | done |
+| SMP-008 | M2 | BKL entry/exit placement in the generic entry paths | `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs`, arch entry asm | SMP-007 | queued, moved to M2 with the first real second CPU |
+| SMP-009 | M1 | Split clock tick into global (BSP) and per-CPU layers | `crates/kernel/src/clock.rs` | SMP-007 | done |
+| SMP-010 | M2 | Idle loop and per-CPU idle proc (generic plus sim) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, `crates/arch-sim/src/hal.rs` | SMP-009 | queued, moved to M2 with the first real second CPU |
 | SMP-011 | M2 | x86 ACPI MADT parser (pure, host-tested) | `crates/arch-x86_64/src/acpi.rs` (new), `crates/arch-x86_64/src/lib.rs` | SMP-007 | queued |
 | SMP-012 | M2 | x86 APIC IPI send, LAPIC timer, x2APIC access | `crates/arch-x86_64/src/apic.rs` | SMP-011 | queued |
 | SMP-013 | M2 | x86 per-CPU GDT/TSS/IST/stacks and syscall statics | `crates/arch-x86_64/src/lib.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/segments.rs` | SMP-012 | queued |
@@ -81,3 +81,16 @@ the workspace gate after each wave.
 - 2026-12-08: SMP-007 reported green by its agent (`cargo test -p kernel` 432
   passed, clippy clean) and is waiting for supervisor validation. M0 is being
   committed at the milestone boundary, per the commit policy above.
+- 2026-12-08: M0 committed as `223f3c093` (`feat(smp): add per-CPU storage
+  and queue routing`) after the full gate and all six arch gates. The pre-commit
+  hook reran clippy and passed. SMP-007 validated: `cargo test -p kernel` 432
+  passed, clippy clean, `just check` green. SMP-009 assigned.
+- 2026-12-08: supervisor re-sequenced SMP-008 and SMP-010 into M2. Adding BKL
+  calls before a second CPU exists would only add no-op entry work, and the
+  placement has to be done next to the arch entry paths and the idle loop that
+  exercise it. M1 is now the generic core plus the BSP-only clock tick.
+- 2026-12-08: SMP-009 reported green with a verified pre-change failure (the
+  CPU 1 tick advanced `MONOTONIC`, test failed at clock.rs:859). Supervisor
+  validation: workspace tests all ok (kernel 433), clippy Finished, `just check`
+  green, `cargo xtask gate-arches` rerun green with fresh logs for all six
+  gates. M1 is complete and ready for its milestone commit.
