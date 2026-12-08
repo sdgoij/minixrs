@@ -229,10 +229,11 @@ scratch register that would clobber a syscall argument.
   `boot`, `smp`, `fork`, `waitid`, `writeback`, `winprobe`, `procfs`, `burst`,
   `ttytimeout`, `pipeblock` and `threads` gates, then stops at `coreutils-minix
   --arch riscv64`. That gate is a documented pre-existing failure: KNOWN_ISSUES
-  item 84 records that the same gate fails at the `tee` step with item 79's
-  EPIPE and blocks `test-arches` on riscv64. It is layout-sensitive (M2 passed
-  by luck; M3's riscv code shifts the kernel image, and the failing step varies
-  between `cat | wc -l` and `ls | head`), and the aarch64 `coreutils-minix` gate
+  item 84 recorded the `chmod -R` failure at step 45 (the `libc::stat` under-size
+  fixed under item 93 on 2026-11-24), and item 79's three-stage-pipeline EPIPE
+  can fail it at the `tee` step; either blocks `gate-arches` on riscv64. The
+  step that varies here (`cat | wc -l`, `ls | head`) is item 79's shape: M2
+  passed by luck when the image shifted, and the aarch64 `coreutils-minix` gate
   passes on the same tree, so the SMP work is not the cause. M3 is committed on
   the SMP gates and the riscv gates up to the known-red fixture. SMP-017 (PLIC
   per-hart contexts and IPI dispatch) stays queued with M5, when APs run the
@@ -270,10 +271,27 @@ scratch register that would clobber a syscall argument.
   coreutils-wedge, coreutils-minix, fileread, c-direct), as do the
   layout-sensitive x86 `fileread` and `coreutils-minix` gates and the riscv
   `fileread`, `qemu` and `boot` gates. `gate-arches` still stops at the
-  pre-existing riscv `coreutils-minix` failure (KNOWN_ISSUES items 79 and 84),
-  which is unchanged by this milestone; every gate before it passes, including
+  pre-existing riscv `coreutils-minix` failure (item 79's pipeline EPIPE; item
+  84's `chmod -R` was the `libc::stat` defect fixed under item 93), which is
+  unchanged by this milestone; every gate before it passes, including
   the riscv `smp` gate. M4 is committed. M5 (SCHED `pick_cpu`, RS CPU hints,
   `sysconf`, procfs, and the per-CPU identity the APs will need) is next.
+- 2026-12-08: re-checked the riscv `coreutils-minix` gate behind the M3/M4
+  notes. `cargo xtask gate coreutils-minix --arch riscv64` completed all 201
+  steps on HEAD in two of three runs (the third stopped at item 79's `tee`
+  step), and item 84's reproducer (`mkdir d4`, `touch d4/f4`, `chmod
+  700 d4`, `chmod -R 700 d4`) runs green. Item 79 reproduced once in a full
+  gate run at step 26 (`cat tee.out | wc -l` answered `cat: tee.out: Unknown
+  error 32`), but it is a race: the same first 26 steps passed seven isolated
+  boots (one with `-icount shift=7`), as did the isolated last stages (`cat -`,
+  `wc -l`, `head -1`). A rebuild with the `libc::stat` pads removed (the
+  88-byte layout of item 93) did not reproduce it, so the overflow is not the
+  (only) trigger. Item 84's cause was `libc::stat` being 88 bytes and writing 24
+  bytes past `safe_traversal`'s `DirFd` on riscv64; the `libc` bump landed the
+  112-byte layout on 2026-11-24 (item 93, commit `3b004b6a1`), so the M3/M4 stop
+  was item 79's pipeline, not item 84. Item 79 stays open: no fixing commit is
+  identified, and it was layout-sensitive, so a green boot is not evidence that
+  the last stage can no longer fault. Item 84 is moved to Resolved.
 
 ## SMP-014 design note
 

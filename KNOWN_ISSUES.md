@@ -294,33 +294,17 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     in the middle pass because its write happens before the mix-up can be observed. The fd dump
     above refutes that: the last stage's stdin is the second pipe's read end.
 
-84. **`chmod -R` cannot reach the entries of the directory it just changed (riscv64 only, found
-    2026-11-22).** In the guest, as `uid=0(root)` and owner of the tree:
-
-    ```
-    coreutils mkdir d4
-    coreutils touch d4/f4
-    coreutils chmod 700 d4
-    coreutils stat d4/f4          # works
-    coreutils chmod 700 d4/f4     # works
-    coreutils chmod -R 700 d4     # chmod: cannot access 'd4/f4': Permission denied
-    ```
-
-    So resolving a path through the 0700 directory, `stat`ting the child, and a non-recursive
-    `chmod` on it all work; only the recursive walk fails. `coreutils ls d3` after
-    `chmod 700 d3` works too, so the `x` bit is not being ignored. The same steps pass in
-    `test-coreutils-minix` on x86_64 and aarch64, so whatever differs is in the riscv64 VFS
-    path the walker uses rather than in the mode check itself. The first thing to compare is
-    how the walk reaches each entry: uutils' recursive `chmod` descends through a directory
-    handle (`openat`/`fstatat`, with `AT_SYMLINK_NOFOLLOW`), which a plain path lookup does
-    not, and that is the difference the three commands above already isolate.
-
-    Found while validating item 83, and it predates that fix: the same failure occurs with the
-    old 4096-page cache. It blocks `just test-coreutils-minix riscv64` at step 45, and so
-    `just test-arches`, on riscv64. The same gate can also fail earlier at the `tee` step with
-    item 79's `EPIPE`.
-    (`crates/servers/src/vfs/call.rs`, `crates/userland/src/bin/coreutils*`,
-    `tools/smoke/coreutils-minix.tsv`)
+    **Re-checked 2026-12-08: reproduced once, and it is a race.** A full `cargo xtask gate
+    coreutils-minix --arch riscv64` stopped at step 26 (`coreutils cat tee.out | coreutils wc
+    -l`) with `cat: tee.out: Unknown error 32` and no `2`, so the last stage `wc` was gone
+    before it printed; that is this defect, on the `tee` step. The same first 26 steps then ran
+    green in seven isolated boots (six plain, one with `-icount shift=7`), as did five 3-line
+    pipelines, two 100-line ones, and the isolated last stages (`cat`, `cat -`, `wc -l`, `head
+    -1` behind `cat ts | echo Y`), so the after-first-pipeline determinism first measured no
+    longer holds. Rebuilding with the `libc::stat` pads removed (item 93's 88-byte layout) did
+    not reproduce it either, so the stat overflow is not the (only) trigger. The item stays
+    open: the next instrument is the kernel's `PAGE_FAULT_INFO` for the dead stage, read over
+    a QEMU monitor while the guest is still at the prompt.
 
 ---
 
@@ -3361,6 +3345,24 @@ from resolving, is under `# Resolved issues`.
     entry naming frame 0).
     (`crates/servers/src/vm/proc.rs`, `crates/servers/src/vm/cow.rs`,
     `crates/arch-riscv64/src/trap.rs`, `crates/arch-riscv64/src/hal.rs`)
+
+84. **~~`chmod -R` could not reach the entries of the directory it had just changed (riscv64
+    only)~~**: FIXED (2026-11-24, the same fix as item 93). `libc::stat` declared its three
+    timestamps as bare `i64`s, so it was 88 bytes while the C `struct stat` and
+    `minix-libc`'s `fill_c_stat` write 112; every Rust caller that handed one to
+    `stat`/`lstat`/`fstatat` had 24 bytes written past the buffer. On riscv64 that landed on
+    `safe_traversal`'s `DirFd`, so `coreutils chmod -R` called `fchmodat` on a descriptor that
+    was no longer the directory's, and uutils reported the failure as `cannot access
+    '<dir>/<entry>': Permission denied`. The `libc` crate now carries the three `_nsec`
+    members, and `libc/src/minix/fs.rs`'s `the_rust_stat_matches_the_c_header` pins the
+    112-byte layout at offsets 64, 80 and 96.
+
+    **Validation (2026-12-08).** The item's reproducer runs green, and `cargo xtask gate
+    coreutils-minix --arch riscv64` completes all 201 steps on this tree in two of three runs
+    (the third stopped earlier, at item 79's `tee` step). The inode table is not involved: the
+    same gate also passes with `NR_INODES` temporarily back at 512. The `tee`/pipeline failure
+    this item mentioned is item 79, a separate defect.
+    (`libc/src/minix/fs.rs`, `crates/minix-libc/src/lib.rs`, `tools/smoke/coreutils-minix.tsv`)
 
 1. **Piped serial input can lose bytes under instant `-qmp`/`-s` bursts** —
    the SIE fix (Phase E) landed: `trap_asm.rs` re-enables `SIE` during
