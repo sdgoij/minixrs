@@ -89,13 +89,10 @@ unsafe extern "C" fn ap_entry() -> ! {
 ///
 /// The logical id is authoritative here: S-mode cannot read `mhartid` (an
 /// M-mode CSR), and the BSP put the logical id in `opaque` precisely so the AP
-/// does not need a hart-to-logical mapping. A correct S-mode identity is only
-/// needed once APs run the scheduler (M5).
+/// does not need a hart-to-logical mapping. This hart publishes that id and its
+/// kernel-stack top into `PERCPU[logical]` before it marks itself ready.
 #[cfg(not(feature = "integration-tests"))]
 extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
-    // The hart id is informational: every generic table indexes by logical id.
-    let _ = hart;
-
     // SAFETY: `ap_entry` set `sp` from AP_STACK_TOP before this call, and each
     // operation below is ring-S setup for this hart. The MMU is still off, so
     // this code, its stack and the statics are reached at identity (physical)
@@ -108,15 +105,26 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
             arch_riscv64::boot::enable_mmu(root);
         }
 
-        // The S-mode trap entry builds its frame below the interrupted SP and
-        // uses sscratch for the interrupted t0 slot. This hart has no timer or
-        // IPI handler in this milestone, so a trap is a programming error, but
-        // installing the vector keeps a stray one from jumping to address 0.
+        // The trap entry builds its frame below the interrupted SP and reads
+        // sscratch to tell a U-mode trap (sscratch = this hart's stack top) from
+        // an S-mode one (sscratch = 0). This hart has no timer or IPI handler in
+        // this milestone, so a trap is a programming error, but installing the
+        // vector keeps a stray one from jumping to address 0.
         let trap_vec = arch_riscv64::trap_asm::trap_vector_addr();
         core::arch::asm!("csrw stvec, {addr}", addr = in(reg) trap_vec, options(nomem, nostack));
-        let sp: u64;
-        core::arch::asm!("mv {sp}, sp", sp = out(reg) sp, options(nomem, nostack));
-        core::arch::asm!("csrw sscratch, {sp}", sp = in(reg) sp, options(nomem, nostack));
+
+        // Publish this hart's identity by explicit index before it is used:
+        // `current_cpu_index` finds the logical id from `sp`, so the stack top
+        // and hart id have to be in `PERCPU[logical]` first. The top is the
+        // AP_STACK_TOP the BSP filled, which `ap_entry` loaded into `sp`.
+        let stack_top = AP_STACK_TOP
+            .get(logical as usize)
+            .map(|s| s.load(core::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(0);
+        arch_riscv64::cpulocals::publish_identity(logical as usize, hart as u32, stack_top);
+
+        // sscratch is 0 while in S-mode; a U-mode trap re-arms it to the top.
+        core::arch::asm!("csrw sscratch, zero", options(nomem, nostack));
     }
 
     kernel::smp::ap_mark_ready(logical as u32);
@@ -306,16 +314,25 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
         core::arch::asm!("csrw stvec, {addr}", addr = in(reg) trap_vec, options(nomem, nostack));
     }
 
-    // Initialize sscratch to the current stack pointer BEFORE enabling any
-    // interrupts.  The trap handler swaps SP with sscratch on EVERY trap;
-    // if sscratch holds garbage, the first timer interrupt corrupts the stack.
+    // Initialize sscratch to 0 BEFORE enabling any interrupts. The trap entry
+    // treats a nonzero sscratch as a U-mode kernel-stack top, so a stray S-mode
+    // trap before the identity is published must find 0 here rather than
+    // whatever OpenSBI left.
     unsafe {
-        core::arch::asm!("csrw sscratch, sp", options(nomem, nostack));
+        core::arch::asm!("csrw sscratch, zero", options(nomem, nostack));
     }
 
-    // Initialize per-CPU data (tp register)
+    // Initialize per-CPU data (tp) and publish this hart's logical id and
+    // kernel-stack top by explicit index. `tp` points at CPU 0's block, but
+    // `current_cpu_index` finds the CPU from `sp`, so the kernel-stack top has
+    // to be written here.
+    unsafe extern "C" {
+        static __boot_stack_top: u8;
+    }
     unsafe {
         arch_riscv64::cpulocals::init_cpulocals();
+        let boot_stack_top = core::ptr::addr_of!(__boot_stack_top) as u64;
+        arch_riscv64::cpulocals::publish_identity(0, hart_id as u32, boot_stack_top);
         kernel::panic::mark_cpulocals_ready();
     }
 

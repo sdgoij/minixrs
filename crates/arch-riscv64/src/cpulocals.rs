@@ -5,9 +5,9 @@
 //! current CPU. Per-CPU storage is therefore an array indexed by logical CPU id,
 //! and the current CPU comes from [`current_cpu_index`].
 //!
-//! Milestone M0 keeps every access on logical CPU 0, the boot CPU; the
-//! `mhartid` to logical-id mapping and the AP bring-up that fills the other
-//! entries arrive in milestone M3.
+//! The calling CPU is found from the stack pointer: each hart publishes its
+//! `kernel_stack_top` at bring-up and [`cpu_for_stack`] maps the running sp
+//! back to that slot. `tp` is never read to find the CPU.
 
 #![cfg(target_arch = "riscv64")]
 
@@ -16,6 +16,12 @@ use core::sync::atomic::AtomicU32;
 
 /// Maximum number of CPUs with per-CPU storage.
 pub const MAX_CPUS: usize = 8;
+
+/// Size of one hart's kernel stack.
+///
+/// Matches the linker script's 64 KiB boot stack (`tools/minix-raw-riscv64.ld`
+/// reserves `0x10000`) and `start_aps`'s `STACK_PAGES` (16 pages).
+pub const STACK_SIZE: u64 = 64 * 1024;
 
 /// Per-CPU storage structure.
 ///
@@ -71,12 +77,78 @@ impl BootCpuStorageCell {
 pub static PERCPU: [BootCpuStorageCell; MAX_CPUS] =
     [const { BootCpuStorageCell::new(PerCpuStorage::new_zeroed()) }; MAX_CPUS];
 
-/// Logical index of the calling CPU.
+/// Pick the logical CPU that owns `sp`, given each CPU's kernel-stack top.
 ///
-/// Milestone M3 replaces this constant with the `mhartid` to logical id
-/// mapping.
-pub fn current_cpu_index() -> usize {
+/// A hart's stack is the half-open-below, closed-above range
+/// `(top - STACK_SIZE, top]`: the running sp sits strictly above the lower
+/// bound, and `top` itself (before any frame is pushed) is included. A zero
+/// `top` is an unpublished slot and is skipped. Falls back to CPU 0 when `sp`
+/// is in no published range, which is the state during early boot before
+/// [`publish_identity`] runs and the safe answer for a stray sp.
+///
+/// Pure and `#[inline]`: the caller supplies the tops, so the host suite can
+/// exercise the range rule without a real stack.
+#[inline]
+pub fn cpu_for_stack(sp: u64, tops: &[u64]) -> usize {
+    for (i, &top) in tops.iter().enumerate() {
+        if top != 0 {
+            let lower = top.saturating_sub(STACK_SIZE);
+            if sp > lower && sp <= top {
+                return i;
+            }
+        }
+    }
     0
+}
+
+/// Logical index of the calling CPU, derived from the current stack pointer.
+///
+/// Each hart's `kernel_stack_top` is published by [`publish_identity`] at
+/// bring-up, so the running sp falls inside exactly one
+/// `(top - STACK_SIZE, top]` range. Before the boot hart publishes its identity
+/// every top is 0 and this returns 0, the boot CPU.
+#[inline]
+pub fn current_cpu_index() -> usize {
+    let sp: u64;
+    unsafe {
+        core::arch::asm!("mv {sp}, sp", sp = out(reg) sp, options(nomem, nostack));
+    }
+    let mut tops = [0u64; MAX_CPUS];
+    for (i, slot) in tops.iter_mut().enumerate() {
+        // SAFETY: i < MAX_CPUS, so percpu(i) is non-null. Volatile because
+        // another hart publishes its own slot concurrently.
+        *slot = unsafe {
+            core::ptr::read_volatile(core::ptr::addr_of!((*percpu(i)).kernel_stack_top))
+        };
+    }
+    cpu_for_stack(sp, &tops)
+}
+
+/// Publish this hart's logical id, hart id and kernel-stack top into
+/// `PERCPU[cpu]`.
+///
+/// Writes by explicit index, never through [`current_cpu_index`]/`tp`: an AP
+/// calls this before its own identity exists, so reading the identity it is
+/// about to create would be circular. The release fence orders the field
+/// writes before any later reader that observes the stack top.
+///
+/// # Safety
+///
+/// `cpu` must be below [`MAX_CPUS`] (an out-of-range index is ignored), and
+/// each CPU must publish once during bring-up before it relies on its identity.
+pub unsafe fn publish_identity(cpu: usize, hart: u32, stack_top: u64) {
+    let storage = unsafe { percpu(cpu) };
+    if storage.is_null() {
+        return;
+    }
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*storage).hart_id), hart);
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!((*storage).kernel_stack_top),
+            stack_top,
+        );
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 }
 
 /// Pointer to the storage for `cpu`, or null when `cpu` is out of range.
@@ -280,6 +352,78 @@ mod tests {
             assert_eq!((*cpu0).current_proc, saved);
             assert_eq!((*cpu1).current_proc, MARKER);
             (*cpu1).current_proc = 0;
+        }
+    }
+
+    #[test]
+    fn test_stack_size_is_64_kib() {
+        // Must match tools/minix-raw-riscv64.ld's `0x10000` and start_aps's
+        // `STACK_PAGES * 4096`.
+        assert_eq!(STACK_SIZE, 64 * 1024);
+    }
+
+    #[test]
+    fn test_cpu_for_stack_empty_table_is_zero() {
+        assert_eq!(cpu_for_stack(0x1000, &[]), 0);
+    }
+
+    #[test]
+    fn test_cpu_for_stack_top_and_last_byte_match() {
+        let tops = [0u64, 0x20_0000];
+        // sp == top (no frame pushed) matches CPU 1.
+        assert_eq!(cpu_for_stack(0x20_0000, &tops), 1);
+        // sp == top - 1 is the last byte in range.
+        assert_eq!(cpu_for_stack(0x1F_FFFF, &tops), 1);
+    }
+
+    #[test]
+    fn test_cpu_for_stack_lower_bound_is_exclusive() {
+        let tops = [0u64, 0x20_0000];
+        let lower = 0x20_0000 - STACK_SIZE;
+        // sp == top - STACK_SIZE is the exclusive lower bound: not in range.
+        assert_eq!(cpu_for_stack(lower, &tops), 0);
+        // One byte above the lower bound is in range.
+        assert_eq!(cpu_for_stack(lower + 1, &tops), 1);
+    }
+
+    #[test]
+    fn test_cpu_for_stack_two_disjoint_ranges() {
+        let tops = [0x10_0000u64, 0x30_0000];
+        assert_eq!(cpu_for_stack(0x0F_FFF0, &tops), 0);
+        assert_eq!(cpu_for_stack(0x10_0000, &tops), 0);
+        assert_eq!(cpu_for_stack(0x2F_FFF0, &tops), 1);
+        assert_eq!(cpu_for_stack(0x30_0000, &tops), 1);
+        // Between the two ranges (above CPU 0's top, below CPU 1's lower
+        // bound): falls back to 0.
+        assert_eq!(cpu_for_stack(0x20_0000, &tops), 0);
+    }
+
+    #[test]
+    fn test_cpu_for_stack_out_of_range_is_zero() {
+        let tops = [0x10_0000u64, 0x30_0000];
+        assert_eq!(cpu_for_stack(0, &tops), 0);
+        assert_eq!(cpu_for_stack(0x1000_0000, &tops), 0);
+    }
+
+    #[test]
+    fn test_publish_identity_write_is_isolated() {
+        unsafe {
+            // Publish to CPU 1 only and confirm CPU 0 is untouched.
+            let cpu0 = percpu(0);
+            let cpu1 = percpu(1);
+            let saved0_hart = (*cpu0).hart_id;
+            let saved0_top = (*cpu0).kernel_stack_top;
+
+            publish_identity(1, 7, 0x1234_5000);
+
+            assert_eq!((*cpu1).hart_id, 7);
+            assert_eq!((*cpu1).kernel_stack_top, 0x1234_5000);
+            assert_eq!((*cpu0).hart_id, saved0_hart);
+            assert_eq!((*cpu0).kernel_stack_top, saved0_top);
+
+            // Leave CPU 1 in its initial zero state for the other tests.
+            (*cpu1).hart_id = 0;
+            (*cpu1).kernel_stack_top = 0;
         }
     }
 }

@@ -929,7 +929,14 @@ pub fn read_frame_pointer() -> u64 {
     fp
 }
 
-/// Return the current CPU ID (RISC-V: mhartid CSR).
+/// Return the raw `mhartid` CSR.
+///
+/// `mhartid` is an M-mode CSR. In S-mode this read either traps or is emulated
+/// by the machine-mode firmware, so the value is the hardware hart id, not the
+/// logical CPU index, and it must stay off the identity path:
+/// [`current_cpu_index`](crate::cpulocals::current_cpu_index) derives the
+/// logical id from the current stack pointer, which works per hart once
+/// `publish_identity` has run.
 pub fn cpu_id() -> u32 {
     let hartid: u64;
     unsafe {
@@ -1167,8 +1174,9 @@ pub fn max_cpus() -> usize {
 
 /// Logical id of the calling CPU.
 ///
-/// Milestone M3 replaces the constant mapping with the `mhartid` to logical id
-/// lookup.
+/// Comes from [`crate::cpulocals::current_cpu_index`], which maps the running
+/// stack pointer to the hart's published identity, so every indexed accessor
+/// below is per hart.
 pub fn current_cpu_id() -> u32 {
     crate::cpulocals::current_cpu_index() as u32
 }

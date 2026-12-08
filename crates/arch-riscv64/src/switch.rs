@@ -19,6 +19,12 @@
 /// with interrupts disabled. Never returns.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
+    // sscratch must hold this hart's kernel-stack top while the process runs in
+    // U-mode: a U-mode trap reads it as the stack to build its frame on. The
+    // process runs on this hart, so the top is this CPU's published one, not the
+    // current sp (which is somewhere mid-stack). `current_cpu_index` still finds
+    // this hart from sp because we have not switched stacks yet.
+    let stack_top = crate::cpulocals::kernel_stack_top();
     unsafe {
         core::arch::asm!(
         // Save proc_ptr in t6 (t6 is skipped in GPR loads below, so it persists).
@@ -38,9 +44,10 @@ pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
         "csrw    satp, t0",
         "sfence.vma",
 
-        // Save kernel sp to sscratch (before any U-mode trap can happen).
-        "mv      t0, sp",
-        "csrw    sscratch, t0",
+        // Arm sscratch with this hart's kernel-stack top before any U-mode trap
+        // can happen (t2 carries it in). The old code wrote the current sp
+        // here; the trap entry expects the top, not a mid-stack address.
+        "csrw    sscratch, t2",
 
         // Load all GPRs except x0 (offset 0, holds sepc), t6 (offset 248, holds sstatus),
         // and sp/a0 (loaded at the end).
@@ -84,6 +91,7 @@ pub unsafe fn switch_to_user(proc_ptr: *const u8) -> ! {
             "csrw    sstatus, t0",
             "sret",
 
+            in("t2") stack_top,
             in("a0") proc_ptr,
             options(noreturn),
         );

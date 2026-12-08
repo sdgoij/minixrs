@@ -66,7 +66,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
-| SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | queued |
+| SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/switch.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | done |
 | SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-026a | queued |
 | SMP-027 | M5 | Per-CPU idle procs and the AP schedule loop | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | queued |
 | SMP-028 | M5 | Placement policy, cross-CPU wakeups, real `smp_schedule`/`smp_ipi_*` | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, arch HAL IPI send, `crates/servers/src/sched.rs` | SMP-027 | queued |
@@ -374,8 +374,20 @@ Validation: x86 and aarch64 `gate smp`, `gate smp-ipi`, `gate qemu`, `gate boot`
 and `gate image` all pass; riscv64 `gate smp-ipi`, `gate boot` still pass
 (unchanged tree); `cargo test --workspace`, workspace clippy and `just check`
 green. A first riscv `smp-ipi` attempt failed in `dynlib-riscv64` only because it
+timeout, and `just check` green. A first riscv `smp-ipi` attempt failed in `dynlib-riscv64` only because it
 ran concurrently with a second gate against the same `target/`; re-run alone it
 passes.
+
+SMP-026a gave riscv64 a per-hart kernel stack and logical id. `sscratch` now
+means "this hart's kernel-stack top in U-mode, 0 in S-mode": trap entry branches
+on it, clears it after the t0 fixup, and re-arms it SPP-conditionally on exit
+(`sp + 296` for a U-mode return, `0` for S-mode). `ap_main` publishes its
+`hart_id` and `kernel_stack_top` by explicit index before `ap_mark_ready`, and
+`current_cpu_index()` is now the pure `cpu_for_stack(sp, tops)` over the published
+`(top - 64 KiB, top]` ranges with a CPU-0 fallback. `switch_to_user` arms
+`sscratch` with the target hart's published top. Gate: riscv64 `qemu`, `boot`,
+`smp`, `smp-ipi` and `image` all pass; workspace tests, workspace clippy and
+`just check` green.
 
 ## SMP-014 design note
 

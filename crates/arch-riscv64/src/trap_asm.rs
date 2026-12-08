@@ -12,23 +12,19 @@ global_asm!(
 .align 2
 
 trap_vector:
-    # Swap t0 with sscratch: sscratch = the interrupted t0 (preserved for the
-    # frame), t0 = the old sscratch value. The old sscratch value itself is
-    # irrelevant — this entry no longer swaps SP (see below) — so t0 is free
-    # to be clobbered by the SPP check.
+    # sscratch is this hart's kernel-stack top while in U-mode and 0 while in
+    # S-mode. Swap it with t0: sscratch now holds the interrupted t0 (spilled
+    # into the frame below) and t0 holds the old sscratch, the U-mode stack top
+    # or 0.
     csrrw   t0, sscratch, t0
-    # Trap source from sstatus.SPP (the CPU sets it on entry): 0 = U-mode,
-    # 1 = S-mode. A U-mode trap runs on the kernel stack (__boot_stack_top).
-    # An S-mode fault taken mid-syscall keeps the interrupted kernel SP — the
-    # frame goes BELOW it so the syscall's own stack and its U-mode trap frame
-    # (at the kernel stack top) stay intact for the eventual syscall-exit
-    # sret. The interrupted SP is spilled below the frame in both cases.
-    csrr    t0, sstatus
-    srli    t0, t0, 8
-    andi    t0, t0, 1
-    bnez    t0, 1f
-    # U-mode: kernel stack = __boot_stack_top (fixed symbol).
-    la      t0, __boot_stack_top
+    # t0 == 0 means an S-mode trap: keep the interrupted kernel SP and build the
+    # frame below it, so the syscall's own stack and its U-mode trap frame (at
+    # the kernel stack top) stay intact for the eventual syscall-exit sret.
+    # t0 != 0 means a U-mode trap: t0 is this hart's kernel-stack top. The
+    # interrupted SP is spilled below the frame in both cases.
+    beqz    t0, 1f
+    # U-mode: build the frame below this hart's own top. It is never a fixed
+    # symbol, so an AP lands on its own stack.
     addi    t0, t0, -296            # t0 = frame base (top - 296)
     sd      sp, -24(t0)             # interrupted user sp, below the frame
     mv      sp, t0
@@ -106,6 +102,10 @@ trap_vector:
     csrr    t4, sscratch
     sd      t4, 40(sp)
 
+    # The interrupted t0 is now in the frame; clear sscratch so a nested S-mode
+    # trap (SIE may be on for a U-mode trap) takes the S-mode branch above.
+    csrw    sscratch, zero
+
     # Re-enable SIE for user-mode traps (SPP=0) so interrupt-driven UART RX
     # keeps draining while the kernel processes the trap; a bursty push
     # otherwise overruns the 16550 FIFO during long kernel windows. S-mode
@@ -164,11 +164,18 @@ trap_vector:
 1:
     csrw    sstatus, t0
 
-    # Re-arm sscratch for the next trap: the U-mode kernel stack. (S-mode
-    # resumes don't swap SP — their frames go below the interrupted SP — so
-    # sscratch's value is only used as the interrupted-t0 spill slot.)
-    la      t0, __boot_stack_top
+    # Re-arm sscratch per the return mode. A U-mode return restores the
+    # "sscratch = this hart's kernel-stack top" half of the invariant: the frame
+    # base is top - 296, so sp + 296 is that top. An S-mode return (a syscall
+    # fault resuming the kernel) leaves sscratch 0, so the next S-mode trap keeps
+    # the interrupted SP. t1 still holds SPP from the check above (0 = U, 1 = S).
+    bnez    t1, 2f
+    addi    t0, sp, 296
     csrw    sscratch, t0
+    j       3f
+2:
+    csrw    sscratch, zero
+3:
 
     # Restore GPRs (except sp)
     ld      ra,   8(sp)
