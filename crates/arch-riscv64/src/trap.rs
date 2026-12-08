@@ -234,13 +234,55 @@ unsafe fn sbi_hex(val: u64) {
     }
 }
 
-/// The main trap handler — called from trap_asm.S.
+/// The main trap handler, called from trap_asm.S.
+///
+/// Takes the recursive big kernel lock once for the whole trap, runs the body,
+/// then releases according to the frame's resume mode (see
+/// `bkl_leave_for_frame`). The fatal `wfi` loops in the body never return, so
+/// their release is intentionally skipped.
 ///
 /// # Safety
 ///
-/// Must only be called from the trap vector with interrupts disabled.
+/// Must only be called from the trap vector.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trap_handler(frame: &mut [u8; 296]) {
+    // A U-mode trap's handler runs with sstatus.SIE=1 (trap_asm.rs re-enables it
+    // so UART RX drains), so `bkl_enter`/`bkl_exit` bracket their work with
+    // irq_save/irq_restore.
+    unsafe { crate::hal::bkl_enter() };
+    unsafe { trap_handler_body(frame) };
+    unsafe { bkl_leave_for_frame(frame) };
+}
+
+/// Release the big kernel lock according to the frame's resume mode.
+///
+/// A resume to U-mode (SPP=0, sstatus bit 8) means the handler swapped a user
+/// frame in and abandoned this CPU's nested entries, so the whole depth is
+/// dropped. A resume to S-mode returns to the interrupted kernel code, which
+/// owns its own depth, so one level is dropped.
+///
+/// # Safety
+///
+/// Must follow exactly one `bkl_enter` for the trap whose frame this is.
+unsafe fn bkl_leave_for_frame(frame: &[u8; 296]) {
+    // The trap entry stores sstatus at frame[264..272); SPP is its bit 8.
+    let sstatus = u64::from_ne_bytes(frame[264..272].try_into().unwrap());
+    let spp = (sstatus >> 8) & 1;
+    unsafe {
+        if spp == 0 {
+            crate::hal::bkl_release_all();
+        } else {
+            crate::hal::bkl_exit();
+        }
+    }
+}
+
+/// Trap dispatch body, run under a single `bkl_enter` by `trap_handler`.
+///
+/// # Safety
+///
+/// Must only be called from `trap_handler` with the BKL entered.
+unsafe fn trap_handler_body(frame: &mut [u8; 296]) {
     let scause_val = u64::from_ne_bytes(frame[272..280].try_into().unwrap());
     let code = cause_code(scause_val);
 

@@ -178,28 +178,130 @@ impl Default for Spinlock {
     }
 }
 
-/// Acquire the big kernel lock.
+/// The one big kernel lock every kernel entry contends for.
 ///
-/// A no-op on this port, as on every other one: MINIX's `BKL_LOCK` is
-/// `spinlock_lock(&big_kernel_lock)` and the spinlock primitives compile out when
-/// SMP is off (`arch-x86_64/src/spinlock.rs`: `SPINLOCKS_ACTIVE = CONFIG_SMP &&
-/// CONFIG_MAX_CPUS > 1`), which it is. Deliberately *not* implemented as a real
-/// lock: a caller that nests (C's `kmain` takes it once, interrupt paths take and
-/// release it) would deadlock against itself on a single hart.
-///
-/// # Safety
-///
-/// Must be called in a context where the lock can be safely acquired.
-pub unsafe fn bkl_lock() {}
+/// `arch_common::spinlock::Spinlock` is always a real ticket lock (it does not
+/// read `CONFIG_SMP`), so the recursion depth in per-CPU storage is what keeps
+/// a same-CPU interrupt from deadlocking against the lock it interrupted.
+static BKL: arch_common::spinlock::Spinlock = arch_common::spinlock::Spinlock::new();
 
-/// Release the big kernel lock.
+/// Acquire the big kernel lock without touching the recursion depth.
 ///
-/// A no-op; see `bkl_lock`.
+/// This is the raw lock; `bkl_enter`/`bkl_exit` are the balanced pair that
+/// kernel entries use. A caller that drops and reacquires the lock (the `smp`
+/// wait loops) must pair every `bkl_unlock` with a matching `bkl_lock` before
+/// its enclosing `bkl_exit`, so the ticket count stays balanced and the depth
+/// still reaches zero at the handler's single release point.
 ///
 /// # Safety
 ///
-/// Must be called by the hart that currently holds the lock.
-pub unsafe fn bkl_unlock() {}
+/// The caller must not already hold the lock through a path that will also call
+/// `bkl_enter`; interrupts must be masked so a same-CPU IRQ cannot spin for a
+/// ticket this acquire has not yet been granted.
+pub unsafe fn bkl_lock() {
+    // SAFETY: the caller guarantees it does not already hold the ticket lock.
+    unsafe {
+        BKL.lock();
+    }
+}
+
+/// Release the big kernel lock without touching the recursion depth.
+///
+/// See `bkl_lock` for the balanced drop-and-reacquire rule.
+///
+/// # Safety
+///
+/// The caller must hold the lock.
+pub unsafe fn bkl_unlock() {
+    // SAFETY: the caller guarantees it holds the ticket lock.
+    unsafe {
+        BKL.unlock();
+    }
+}
+
+/// Take the big kernel lock, counting a nested entry instead of relocking.
+///
+/// A U-mode trap runs its handler with `sstatus.SIE=1` (`trap_asm.rs` re-enables
+/// it deliberately so UART RX drains), so the depth check and the acquire are
+/// bracketed with `irq_save`/`irq_restore`: a same-CPU timer tick cannot observe
+/// a half-done acquire and spin for a ticket this CPU already owns.
+///
+/// # Safety
+///
+/// Must be called on this CPU and paired with exactly one `bkl_exit` (or a
+/// single `bkl_release_all`) on the path back to the interrupted context.
+pub unsafe fn bkl_enter() {
+    let saved = irq_save();
+    let depth = crate::cpulocals::bkl_depth();
+    if depth == 0 {
+        // SAFETY: this is the outermost entry on this CPU, so the lock is not
+        // already held by this CPU; interrupts are masked per the bracket.
+        unsafe {
+            bkl_lock();
+        }
+    }
+    // SAFETY: called on this CPU with interrupts masked, so no nested entry can
+    // change the depth concurrently.
+    unsafe {
+        crate::cpulocals::set_bkl_depth(depth + 1);
+    }
+    irq_restore(saved);
+}
+
+/// Leave the big kernel lock, releasing it when the outermost entry exits.
+///
+/// Interrupts stay masked across the depth decrement, and the unlock happens
+/// before `irq_restore` re-enables them: a same-CPU tick must not be able to
+/// re-enter the lock until the outermost level has released it.
+///
+/// # Safety
+///
+/// Must be paired with a preceding `bkl_enter` on this CPU.
+pub unsafe fn bkl_exit() {
+    let saved = irq_save();
+    let depth = crate::cpulocals::bkl_depth();
+    debug_assert!(depth > 0, "bkl_exit without a matching bkl_enter");
+    let depth = depth - 1;
+    // SAFETY: called on this CPU with interrupts masked, so no nested entry can
+    // change the depth concurrently.
+    unsafe {
+        crate::cpulocals::set_bkl_depth(depth);
+    }
+    if depth == 0 {
+        // SAFETY: the outermost `bkl_enter` on this CPU took the lock, so this
+        // CPU holds it now.
+        unsafe {
+            bkl_unlock();
+        }
+    }
+    irq_restore(saved);
+}
+
+/// Drop the whole recursion depth and release the lock once.
+///
+/// Used by a path that abandons the kernel stack without unwinding its nested
+/// entries. On riscv64 the trap epilogue returns to whichever frame the handler
+/// left in place, so a handler that resumes a user process drops all levels here
+/// instead of running the matching `bkl_exit` calls.
+///
+/// # Safety
+///
+/// Must be called on this CPU, on a path that will not also run the matching
+/// `bkl_exit` calls.
+pub unsafe fn bkl_release_all() {
+    let saved = irq_save();
+    if crate::cpulocals::bkl_depth() != 0 {
+        // SAFETY: called on this CPU with interrupts masked.
+        unsafe {
+            crate::cpulocals::set_bkl_depth(0);
+        }
+        // SAFETY: a non-zero depth means this CPU holds the lock.
+        unsafe {
+            bkl_unlock();
+        }
+    }
+    irq_restore(saved);
+}
 
 // The `p_reg` layout the helpers below address, in bytes:
 //

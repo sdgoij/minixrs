@@ -45,6 +45,11 @@ pub struct PerCpuStorage {
     pub run_q_tail: [*mut core::ffi::c_void; 16],
     /// Non-zero while this CPU runs its idle loop (atomic: read across CPUs).
     pub cpu_is_idle: AtomicU32,
+    /// Big kernel lock recursion depth for this CPU (0 when the lock is free).
+    ///
+    /// Only this CPU reads or writes it, with interrupts off, so a relaxed
+    /// atomic is enough.
+    pub bkl_depth: AtomicU32,
 }
 
 impl PerCpuStorage {
@@ -58,6 +63,7 @@ impl PerCpuStorage {
             run_q_head: [core::ptr::null_mut(); 16],
             run_q_tail: [core::ptr::null_mut(); 16],
             cpu_is_idle: AtomicU32::new(0),
+            bkl_depth: AtomicU32::new(0),
         }
     }
 }
@@ -300,6 +306,31 @@ pub unsafe fn set_tsc_ctr_switch(val: u64) {
     }
 }
 
+/// This CPU's big kernel lock recursion depth, zero when the lock is not held.
+///
+/// Resolved through [`current_cpu_index`], so it reads the calling CPU's own
+/// block. Interrupts are off on every path that calls this, so a relaxed load
+/// cannot race a write from the same CPU.
+pub fn bkl_depth() -> u32 {
+    let storage = tp_ptr();
+    unsafe { (*storage).bkl_depth.load(core::sync::atomic::Ordering::Relaxed) }
+}
+
+/// Store this CPU's big kernel lock recursion depth.
+///
+/// # Safety
+///
+/// Must be called on the CPU that owns the storage, with interrupts disabled so
+/// a nested entry cannot change the depth underneath the write.
+pub unsafe fn set_bkl_depth(depth: u32) {
+    let storage = tp_ptr();
+    unsafe {
+        (*storage)
+            .bkl_depth
+            .store(depth, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +355,7 @@ mod tests {
             assert_eq!((*percpu(0)).hart_id, 0);
             assert_eq!((*percpu(0)).tsc_ctr_switch, 0);
             assert_eq!((*percpu(0)).cpu_is_idle.load(Ordering::Relaxed), 0);
+            assert_eq!((*percpu(0)).bkl_depth.load(Ordering::Relaxed), 0);
         }
     }
 
@@ -403,6 +435,16 @@ mod tests {
         let tops = [0x10_0000u64, 0x30_0000];
         assert_eq!(cpu_for_stack(0, &tops), 0);
         assert_eq!(cpu_for_stack(0x1000_0000, &tops), 0);
+    }
+
+    #[test]
+    fn test_bkl_depth_roundtrip() {
+        unsafe {
+            let before = bkl_depth();
+            set_bkl_depth(before + 1);
+            assert_eq!(bkl_depth(), before + 1);
+            set_bkl_depth(before);
+        }
     }
 
     #[test]

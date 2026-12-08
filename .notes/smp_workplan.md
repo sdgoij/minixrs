@@ -67,7 +67,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
 | SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/switch.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | done |
-| SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-026a | queued |
+| SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-026a | done |
 | SMP-027 | M5 | Per-CPU idle procs and the AP schedule loop | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | queued |
 | SMP-028 | M5 | Placement policy, cross-CPU wakeups, real `smp_schedule`/`smp_ipi_*` | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, arch HAL IPI send, `crates/servers/src/sched.rs` | SMP-027 | queued |
 | SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/`, boot tests | SMP-028 | queued |
@@ -388,6 +388,17 @@ on it, clears it after the t0 fixup, and re-arms it SPP-conditionally on exit
 `sscratch` with the target hart's published top. Gate: riscv64 `qemu`, `boot`,
 `smp`, `smp-ipi` and `image` all pass; workspace tests, workspace clippy and
 `just check` green.
+
+SMP-026b activated the same recursive BKL on riscv64. The depth lives in
+`PerCpuStorage`, the lock is the always-real `arch_common` ticket lock, and
+`bkl_enter`/`bkl_exit`/`bkl_release_all` bracket the depth and lock work with
+`irq_save`/`irq_restore` because a U-mode trap runs its handler with SIE=1.
+`trap_handler` wraps its body and releases all when the frame's saved SPP is 0
+(return to U-mode) or exits one level otherwise; the timer callback already
+refuses to switch on SPP=1, so the rule is future-proof rather than currently
+load-bearing. Gate: riscv64 `qemu`, `boot`, `smp`, `smp-ipi` and `image` pass
+with the lock live; workspace tests, workspace clippy and `just check` green.
+With this, all three hardware arches hold a real BKL on every kernel entry.
 
 ## SMP-014 design note
 
