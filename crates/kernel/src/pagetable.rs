@@ -300,13 +300,49 @@ pub unsafe fn map_page(cr3: u64, va: u64, pa: u64, flags: u64) -> Result<(), Pag
     }
 }
 
-/// Flush other ready CPUs' TLBs after a local mapping change.
+/// CPUs (other than `mycpu`) whose current process runs page-table root `root`.
+/// `root_of(cpu)` returns the root a CPU currently runs, or `None` to skip it
+/// (idle, offline). Loading a different root evicts the old one, and the BKL
+/// serialises kernel-mode root switches against this mapping change, so only a
+/// CPU actively running `root` can serve a stale translation.
+#[cfg(any(
+    test,
+    all(
+        target_os = "minix",
+        any(target_arch = "x86_64", target_arch = "riscv64")
+    )
+))]
+fn shootdown_mask_for(
+    root: u64,
+    ncpus: u32,
+    mycpu: u32,
+    root_of: impl Fn(u32) -> Option<u64>,
+) -> u32 {
+    let mut mask = 0u32;
+    for cpu in 0..ncpus.min(32) {
+        if cpu == mycpu {
+            continue;
+        }
+        if root_of(cpu) == Some(root) {
+            mask |= 1u32 << cpu;
+        }
+    }
+    mask
+}
+
+/// Flush the TLBs of the other CPUs that are running `root` after a local
+/// mapping change.
 ///
-/// x86_64 rings a TLB IPI per ready CPU and waits for each acknowledgement, and
-/// riscv64 does the same over its single software interrupt, whose SBI delivery
-/// carries a pending-work bit. aarch64's `tlbi ...is` is already broadcast to the
-/// inner-shareable domain by the local flush, so it compiles to nothing here. A
-/// uniprocessor boot, or a target that never came online, is skipped.
+/// Only a CPU actively running the changed address space can hold a stale
+/// translation: loading any other root evicts the old entries, and the BKL
+/// serialises a kernel-mode temporary switch against this change. So the IPI is
+/// narrowed to the CPUs whose current process uses `root` rather than every
+/// ready CPU. x86_64 rings a TLB IPI per such CPU and waits for each
+/// acknowledgement, and riscv64 does the same over its single software
+/// interrupt, whose SBI delivery carries a pending-work bit. aarch64's
+/// `tlbi ...is` is already broadcast to the inner-shareable domain by the local
+/// flush, so it compiles to nothing here. A uniprocessor boot, or a target that
+/// never came online, is skipped.
 ///
 /// # Safety
 ///
@@ -316,21 +352,25 @@ pub unsafe fn map_page(cr3: u64, va: u64, pa: u64, flags: u64) -> Result<(), Pag
     target_os = "minix",
     any(target_arch = "x86_64", target_arch = "riscv64")
 ))]
-unsafe fn shoot_down_other_cpus() {
+unsafe fn shoot_down_other_cpus(root: u64) {
     let ncpus = crate::smp::NCPUS
         .load(core::sync::atomic::Ordering::Relaxed)
         .min(crate::smp::CONFIG_MAX_CPUS as u32);
     if ncpus <= 1 {
         return;
     }
-    // SAFETY: `cpu_id` reads this CPU's per-CPU logical id.
     let mycpu = unsafe { crate::smp::cpu_id() };
-    let mut mask = 0u32;
-    for cpu in 0..ncpus {
-        if cpu != mycpu && crate::smp::cpu_is_ready(cpu) {
-            mask |= 1u32 << cpu;
+    let mask = shootdown_mask_for(root, ncpus, mycpu, |cpu| {
+        if !crate::smp::cpu_is_ready(cpu) {
+            return None;
         }
-    }
+        let p = crate::hal::sched_current_proc_cpu(cpu) as *mut crate::proc::Proc;
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: the BKL is held, so the proc table entry is stable.
+        Some(unsafe { (*p).p_seg.p_cr3 })
+    });
     if mask != 0 {
         // SAFETY: the caller holds the BKL at depth one.
         unsafe { crate::smp::smp_tlb_shootdown(mask) };
@@ -342,12 +382,12 @@ unsafe fn shoot_down_other_cpus() {
 /// # Safety
 ///
 /// No preconditions; aarch64's local `tlbi ...is` already broadcasts to every
-/// CPU that could cache the entry.
+/// CPU that could cache the entry, so no IPI is needed.
 #[cfg(not(all(
     target_os = "minix",
     any(target_arch = "x86_64", target_arch = "riscv64")
 )))]
-unsafe fn shoot_down_other_cpus() {}
+unsafe fn shoot_down_other_cpus(_root: u64) {}
 
 /// Unmap a single 4KB page. Returns the old PTE value.
 ///
@@ -362,9 +402,10 @@ pub unsafe fn unmap_page(cr3: u64, va: u64) -> Result<u64, PageTableError> {
         }
         write_pte(result.pte_virt, 0);
         crate::hal::tlb_flush_page(va);
-        // The local flush only covers this CPU; a page another CPU may still
-        // have cached must be invalidated there before the frame is reused.
-        shoot_down_other_cpus();
+        // The local flush only covers this CPU; a CPU still running this
+        // address space may have cached the entry and must be invalidated
+        // before the frame is reused.
+        shoot_down_other_cpus(cr3);
         Ok(result.pte_value)
     }
 }
@@ -744,5 +785,27 @@ mod tests {
             let updated_pde = core::ptr::read(pd);
             assert_eq!(updated_pde & PG_PS, 0, "PG_PS should be cleared");
         }
+    }
+
+    #[test]
+    fn test_shootdown_mask_selects_matching_root() {
+        let roots = [0xAAAu64, 0xAAA, 0xBBB, 0xAAA];
+        let mask = shootdown_mask_for(0xAAA, 4, 0, |cpu| Some(roots[cpu as usize]));
+        // Self bit 0 is excluded and the non-matching bit 2 is excluded.
+        assert_eq!(mask, 0b1010);
+    }
+
+    #[test]
+    fn test_shootdown_mask_skips_idle_and_mismatch() {
+        let roots = [Some(0xAAAu64), None, Some(0xBBB), None];
+        let mask = shootdown_mask_for(0xAAA, 4, 0, |cpu| roots[cpu as usize]);
+        assert_eq!(mask, 0);
+    }
+
+    #[test]
+    fn test_shootdown_mask_caps_at_32_cpus() {
+        let mask = shootdown_mask_for(1, 40, 0, |_| Some(1));
+        // Bits 1..=31 set: bit 0 is self and bit 32 would be a shift overflow.
+        assert_eq!(mask, 0xFFFF_FFFE);
     }
 }

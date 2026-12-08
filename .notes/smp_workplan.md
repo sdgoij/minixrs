@@ -61,7 +61,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
-| SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown (x86 + riscv done, no per-process mask yet; aarch64 broadcasts) | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | in progress |
+| SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | done |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
@@ -537,6 +537,19 @@ depth-one BKL caller.
   riscv64 and the documented contract. New host tests
   `test_init_range_uses_size_as_length` and
   `test_init_range_base_greater_than_size` cover both cases.
+- 2026-12-08: SMP-021 done. The remote TLB shootdown is narrowed to the CPUs
+  actively running the changed address space. No persistent `p_stale_tlb` field
+  was added: minixrs runs the kernel on the caller's page tables and serialises
+  kernel execution with the BKL, so loading a different root evicts the old
+  entries and the live entry set is exactly the CPUs whose current process uses
+  the root. The mask is built from `sched_current_proc_cpu` plus `p_seg.p_cr3`;
+  a context switch to another process evicts the previous root, and a
+  kernel-mode temporary `write_cr3` cannot race the change because both hold the
+  BKL. Three new unit tests, `test_shootdown_mask_selects_matching_root`,
+  `test_shootdown_mask_skips_idle_and_mismatch` and
+  `test_shootdown_mask_caps_at_32_cpus`, cover the pure `shootdown_mask_for`
+  helper. `clear_page` still has no remote flush; that is a separate, deliberate
+  gap.
 
 ## SMP-014 design note
 
