@@ -54,14 +54,14 @@ pub unsafe extern "C" fn ap_entry() -> ! {
     core::arch::naked_asm!("call {main}", main = sym ap_main);
 }
 
-/// Per-CPU initialisation an application processor runs before it halts.
+/// Per-CPU initialisation an application processor runs before it idles.
 ///
 /// Loads this CPU's GDT/TSS/IST stacks and GS base, points its syscall MSRs at
 /// the shared entry, brings up its local APIC for IPIs with the timer masked
 /// (APs do not drive the clock in this milestone), then publishes readiness to
-/// the generic core and the BSP mailbox. With no IPI vector installed yet, it
-/// halts with interrupts off so a stray vector cannot be delivered; M5 runs the
-/// idle process here.
+/// the generic core and the BSP mailbox. It finishes with interrupts enabled in
+/// an `hlt` idle loop so a schedule IPI can be delivered; M5 replaces the loop
+/// with the scheduler.
 #[cfg(all(target_os = "minix", target_arch = "x86_64"))]
 extern "C" fn ap_main(cpu: u64) -> ! {
     // SAFETY: the trampoline has entered long mode with a valid stack and the
@@ -85,11 +85,19 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     // BSP is polling.
     unsafe { arch_x86_64::ap_trampoline::write_ready(cpu as u32) };
 
-    // No process is assigned to this CPU yet, and no IPI vector is installed;
-    // halt with interrupts off so an uninstalled vector cannot be delivered.
+    // Enable interrupts and idle in `hlt`. The schedule IPI (vector 0xF1) and
+    // the spurious vector are the only interrupts this CPU can take: its LAPIC
+    // timer is masked (`stop_lapic_timer`) and device IRQs are routed to the
+    // BSP. The schedule-IPI handler records the IPI in `kernel::smp` and EOIs
+    // the LAPIC, then returns here. The next increment runs the scheduler in
+    // place of this idle loop.
+    // SAFETY: ring 0 with this CPU's per-CPU state installed; `sti` and `hlt`
+    // are privileged but this is kernel context.
+    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
     loop {
-        // SAFETY: `cli` disables interrupts and `hlt` is unprivileged-safe here.
-        unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); }
+        // SAFETY: `hlt` waits for the next interrupt; the schedule-IPI handler
+        // returns to the instruction after it after it EOIs the LAPIC.
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }
 }
 

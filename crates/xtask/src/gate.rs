@@ -1222,6 +1222,18 @@ fn table() -> Vec<Gate> {
             },
             "smp: both CPUs came online and the boot suite passed ({arch})",
         ),
+        g_cpus(
+            2,
+            "smp-ipi",
+            X86_ONLY,
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            Action::Suite {
+                kind: SuiteKind::Boot,
+                markers: &["SMP: ipi 1/1 CPUs acked", "ALL TESTS PASSED"],
+            },
+            "smp-ipi: an AP acknowledged a schedule IPI ({arch})",
+        ),
     ];
 
     gates.into_iter().map(with_prepare).collect()
@@ -1271,6 +1283,10 @@ fn with_prepare(mut gate: Gate) -> Gate {
             Prepare::Arch("prepare-build-boot"),
             Prepare::Arch("prepare-mkfs"),
         ],
+        "smp-ipi" => &[
+            Prepare::Arch("prepare-build-boot"),
+            Prepare::Arch("prepare-mkfs"),
+        ],
         _ => gate.prepare,
     };
     gate
@@ -1300,6 +1316,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("qemu", "x86"),
     ("boot", "x86"),
     ("smp", "x86"),
+    ("smp-ipi", "x86"),
     ("fork", "x86"),
     ("waitid", "x86"),
     ("cabi", "x86"),
@@ -2294,6 +2311,22 @@ mod tests {
             assert!(words.contains(&"-smp".to_string()), "{name} lacks -smp");
             assert!(words.contains(&"2".to_string()), "{name} lacks the CPU count");
         }
+    }
+
+    #[test]
+    fn the_smp_ipi_gate_asks_qemu_for_two_cpus() {
+        let gate = find("smp-ipi").expect("the smp-ipi gate exists");
+        assert_eq!(gate.cpus, 2);
+        assert_eq!(gate.arches, X86_ONLY);
+        let arch = arch::resolve("x86").unwrap();
+        let words = command_words(&suite_command(
+            Path::new("root"),
+            arch,
+            SuiteKind::Boot,
+            gate.cpus,
+        ));
+        assert!(words.contains(&"-smp".to_string()), "x86 lacks -smp");
+        assert!(words.contains(&"2".to_string()), "x86 lacks the CPU count");
     }
 
     #[test]

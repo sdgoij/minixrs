@@ -397,6 +397,123 @@ pub unsafe fn eoi() {
     }
 }
 
+/// Signal end-of-interrupt to the local APIC unconditionally.
+///
+/// Unlike [`eoi`], this always writes the LAPIC EOI register. It exists for the
+/// IPI handlers: an IPI is delivered by the local APIC, and acknowledging it in
+/// the 8259 does not clear the LAPIC's in-service bit. That bit must be cleared
+/// even though device IRQs still arrive through the 8259 and `APIC_ENABLED` is
+/// false, so `eoi` cannot be used here. In x2APIC mode the write is MSR `0x80B`,
+/// in xAPIC mode MMIO offset `0x0B0`.
+///
+/// # Safety
+///
+/// Must be called in ring 0 from a handler that took a LAPIC-delivered vector.
+pub unsafe fn eoi_lapic() {
+    // `apic_write` dispatches on APIC_MODE: X2Apic writes MSR 0x80B, XApic
+    // writes the MMIO EOI register, and PicOnly is a no-op because there is no
+    // LAPIC to acknowledge.
+    unsafe { apic_write(APIC_EOI_OFF, 0) }
+}
+
+/// Function pointer type for the schedule-IPI handler.
+pub type SchedIpiFn = unsafe extern "C" fn();
+
+struct SchedIpiCell(UnsafeCell<Option<SchedIpiFn>>);
+unsafe impl Sync for SchedIpiCell {}
+impl SchedIpiCell {
+    const fn new(val: Option<SchedIpiFn>) -> Self {
+        Self(UnsafeCell::new(val))
+    }
+    fn get(&self) -> *mut Option<SchedIpiFn> {
+        self.0.get()
+    }
+}
+
+/// Registered schedule-IPI handler, called by [`sched_ipi_entry`].
+#[used]
+static SCHED_IPI_HANDLER: SchedIpiCell = SchedIpiCell::new(None);
+
+/// Register the function to call when a schedule IPI arrives.
+///
+/// # Safety
+///
+/// Must be called before the local APIC can deliver `IPI_VECTOR_SCHED`, and the
+/// handler must be safe to run on any CPU in interrupt context.
+pub unsafe fn set_sched_ipi_handler(handler: SchedIpiFn) {
+    unsafe {
+        core::ptr::write(SCHED_IPI_HANDLER.get(), Some(handler));
+    }
+}
+
+/// Schedule-IPI entry point, installed at `IPI_VECTOR_SCHED` (0xF1).
+///
+/// The handler runs on the interrupted CPU with GS already pointing at that
+/// CPU's per-CPU record, so `current_cpu_id()` (which reads GS) is the CPU that
+/// took the IPI. The conditional `swapgs` mirrors the timer ISR: an IPI taken
+/// from the AP's kernel `hlt` loop must not swap (CS.RPL 0), while one taken
+/// from user mode must, because GS then still holds the user base.
+///
+/// Only caller-saved registers are pushed: the C handler is ABI-bound to
+/// preserve the callee-saved set, and it touches only the per-CPU counter and
+/// the LAPIC EOI register.
+///
+/// # Safety
+///
+/// Must be installed in the IDT at `IPI_VECTOR_SCHED` with DPL 0.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+#[cfg(target_os = "minix")]
+pub unsafe extern "C" fn sched_ipi_entry() {
+    core::arch::naked_asm!(
+        // Conditional swapgs: an IPI taken from user mode still has the user GS
+        // base, so swap to the kernel GS before the handler reads per-CPU state;
+        // taken in kernel mode (the AP `hlt` loop) GS already points at this
+        // CPU's record and must not swap.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     3f",
+        "swapgs",
+        "3:",
+        // Save the caller-saved registers the handler may clobber.
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+
+        // Call the registered handler if one is installed.
+        "lea    rax, [rip + {handler}]",
+        "mov    rax, [rax]",
+        "test   rax, rax",
+        "jz     4f",
+        "call   rax",
+        "4:",
+
+        // Restore the caller-saved registers in reverse order.
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+
+        // Matching conditional swapgs before returning.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     5f",
+        "swapgs",
+        "5:",
+        "iretq",
+        handler = sym SCHED_IPI_HANDLER,
+    )
+}
+
 /// Detect APIC mode and perform full initialization.
 ///
 /// Reads the IA32_APIC_BASE MSR, determines xAPIC vs x2APIC vs PIC-only

@@ -69,6 +69,14 @@ pub static BSP_CPU_ID: AtomicU32 = AtomicU32::new(0);
 /// Number of hyperthreads per core.
 pub static HT_PER_CORE: AtomicU32 = AtomicU32::new(1);
 
+/// Per-CPU schedule-IPI acknowledgement counts, indexed by logical CPU id.
+///
+/// The BSP sends one schedule IPI to each AP after bring-up and polls the
+/// target's slot, so a zero means that CPU has not entered the schedule-IPI
+/// handler yet. `smp_ipi_alive` is the whole handler body in this milestone;
+/// the scheduler increment will replace it with real work.
+static IPI_ALIVE: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
+
 // Sched IPI data (per-target-CPU, synchronised via BKL)
 
 /// Per-CPU sched-IPI payload.
@@ -231,6 +239,32 @@ pub fn ap_mark_ready(cpu: u32) {
         info.flags.fetch_or(CPU_IS_READY, Ordering::Relaxed);
         AP_CPUS_BOOTED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Record that this CPU took a schedule IPI.
+///
+/// This is the body the BSP registers for the schedule-IPI vector: it runs on
+/// the target CPU with interrupts disabled and credits that CPU's slot. The
+/// logical id comes from the arch HAL, so a CPU the generic layer does not know
+/// (an index outside `CONFIG_MAX_CPUS`) is a no-op rather than a panic.
+pub fn smp_ipi_alive() {
+    // SAFETY: `current_cpu_id` reads this CPU's per-CPU id; it is valid once the
+    // arch entry has brought the CPU up, which is when an IPI can arrive.
+    let cpu = unsafe { cpu_id() } as usize;
+    if let Some(slot) = IPI_ALIVE.get(cpu) {
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many schedule IPIs logical CPU `cpu` has taken.
+///
+/// Returns 0 for an index outside `CONFIG_MAX_CPUS` so a caller polling a CPU
+/// that never came online sees "no ack" instead of panicking.
+pub fn smp_ipi_alive_count(cpu: u32) -> u32 {
+    IPI_ALIVE
+        .get(cpu as usize)
+        .map(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(0)
 }
 
 // SMP initialisation
@@ -704,6 +738,23 @@ mod tests {
         assert!(!cpu_is_ready(CONFIG_MAX_CPUS as u32));
 
         reset_smp_globals();
+    }
+
+    #[test]
+    fn test_smp_ipi_alive_counts_this_cpu() {
+        // Host builds report a single logical CPU; crediting the handler body
+        // must land in that CPU's slot and be visible through the reader.
+        // SAFETY: single-threaded host test; `current_cpu_id` is in range.
+        let cpu = unsafe { cpu_id() };
+        let before = smp_ipi_alive_count(cpu);
+        smp_ipi_alive();
+        assert_eq!(smp_ipi_alive_count(cpu), before + 1);
+    }
+
+    #[test]
+    fn test_smp_ipi_alive_count_out_of_range_is_zero() {
+        assert_eq!(smp_ipi_alive_count(CONFIG_MAX_CPUS as u32), 0);
+        assert_eq!(smp_ipi_alive_count(u32::MAX), 0);
     }
 
     /// Restore the SMP globals the module's tests share and run single-threaded

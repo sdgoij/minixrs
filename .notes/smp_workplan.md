@@ -1,9 +1,11 @@
 # smp_workplan.md: implementation tracker for `.notes/smp.md`
 
-Status: **Wave 1 in progress.** The design is in `.notes/smp.md`. This file is
-the supervisor's tracker: chunk IDs, file ownership, dependencies, acceptance,
-and the progress log. An agent owns a chunk's write scope; the supervisor runs
-the workspace gate after each wave.
+Status: **M5 in progress.** M0 to M4 are committed. The first M5 slice, the
+x86 schedule-IPI handshake that must precede process placement, is implemented
+and gated; SCHED `pick_cpu` and per-CPU placement follow. The design is in
+`.notes/smp.md`. This file is the supervisor's tracker: chunk IDs, file
+ownership, dependencies, acceptance, and the progress log. An agent owns a
+chunk's write scope; the supervisor runs the workspace gate after each wave.
 
 ## Rules for every chunk
 
@@ -57,6 +59,7 @@ the workspace gate after each wave.
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/kernel-boot/src/aarch64.rs`, `crates/arch-aarch64/src/exception.rs` | SMP-018 | queued |
 | SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
+| SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
@@ -292,6 +295,28 @@ scratch register that would clobber a syscall argument.
   was item 79's pipeline, not item 84. Item 79 stays open: no fixing commit is
   identified, and it was layout-sensitive, so a green boot is not evidence that
   the last stage can no longer fault. Item 84 is moved to Resolved.
+- 2026-12-08: M5 first increment, the x86 schedule-IPI handshake. APs now run
+  `sti` and idle in `hlt`; only the schedule IPI at 0xF1 or the spurious vector
+  can wake them, because their LAPIC timer is masked and device IRQs stay on the
+  BSP. `arch-x86_64/src/apic.rs` gained `eoi_lapic` (always writes the LAPIC EOI
+  register, MSR 0x80B under x2APIC and MMIO 0x0B0 under xAPIC, never the 8259
+  EOI that `eoi` sends), a `SchedIpiFn` handler cell with `set_sched_ipi_handler`,
+  and `sched_ipi_entry`, a naked entry that uses the timer ISR's conditional
+  `swapgs` and saves/restores the caller-saved registers around the handler.
+  `kernel/src/smp.rs` gained `IPI_ALIVE`, `smp_ipi_alive` (the handler body,
+  which credits the calling CPU's slot) and `smp_ipi_alive_count`, with two host
+  tests (the increment is visible, an out-of-range read is zero).
+  `kernel-boot/src/main.rs` registers `sched_ipi_c_handler`, installs
+  `sched_ipi_entry` at 0xF1 instead of the no-op stub, and after `start_aps`
+  sends one schedule IPI to every online AP and polls `smp_ipi_alive_count` with
+  a 200M-iteration bound, printing `SMP: ipi {acked}/{started} CPUs acked`. The
+  new x86-only `smp-ipi` gate boots `-smp 2` and requires `SMP: ipi 1/1 CPUs
+  acked` and `ALL TESTS PASSED`; it sits in `ARCH_GATES` after `smp`. Validation:
+  `gate smp-ipi --arch x86` prints `smp-ipi: an AP acknowledged a schedule IPI
+  (x86_64)` and the log shows `SMP: discovered 2 CPUs`, `SMP: 2/2 CPUs online`,
+  `SMP: ipi 1/1 CPUs acked` and `ALL TESTS PASSED`; `gate smp`, `gate boot` and
+  `gate qemu --arch x86` still pass; workspace tests all ok (kernel 438, arch
+  335, xtask 222), workspace clippy clean, `just check` green.
 
 ## SMP-014 design note
 

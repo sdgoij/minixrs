@@ -201,6 +201,36 @@ pub unsafe extern "C" fn kmain() -> ! {
     core::arch::naked_asm!("sub rsp, 8", "jmp kmain_body",);
 }
 
+/// Schedule-IPI handler body for the x86 local APIC.
+///
+/// Runs on the CPU that took the IPI with GS already pointing at that CPU's
+/// per-CPU record, so `smp_ipi_alive` credits the right logical CPU. It records
+/// the IPI for the scheduler increment and always EOIs the LAPIC: the IPI came
+/// from the LAPIC, so the 8259 EOI inside `eoi()` would not acknowledge it.
+#[cfg(all(not(test), target_os = "minix", target_arch = "x86_64"))]
+unsafe extern "C" fn sched_ipi_c_handler() {
+    kernel::smp::smp_ipi_alive();
+    // SAFETY: called from the LAPIC schedule-IPI handler in ring 0.
+    unsafe { arch_x86_64::apic::eoi_lapic() };
+}
+
+/// Poll `smp_ipi_alive_count(cpu)` until the AP has taken the schedule IPI or
+/// the spin budget runs out. Bounded so a CPU that never acknowledges fails the
+/// gate instead of hanging the boot.
+#[cfg(all(not(test), target_os = "minix", target_arch = "x86_64"))]
+fn wait_ipi_alive(cpu: u32) -> bool {
+    // A few hundred million `pause` iterations: long enough for an AP still in
+    // its bring-up tail, short enough that a dead AP fails quickly.
+    const SPIN_LIMIT: u32 = 200_000_000;
+    for _ in 0..SPIN_LIMIT {
+        if kernel::smp::smp_ipi_alive_count(cpu) >= 1 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    kernel::smp::smp_ipi_alive_count(cpu) >= 1
+}
+
 /// Kernel main entry point.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
@@ -531,12 +561,24 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
             (*arch_x86_64::idt::IDT.get()).set_handler(1, db_entry, 0, 0);
 
             // The local APIC is enabled for INIT/SIPI, so an accidental IPI
-            // (0xF1-0xF3) or the spurious vector (0xFF) can be delivered. Point
-            // them at a no-op `iretq` so an uninitialised entry cannot send the
-            // CPU to address 0. SMP-015 installs the real IPI handlers.
+            // (0xF1-0xF3) or the spurious vector (0xFF) can be delivered.
+            // Vector 0xF1 is the real schedule IPI: register its handler body
+            // and install the swapgs-aware entry. The halt and TLB vectors plus
+            // the spurious vector still point at a no-op `iretq` so an
+            // uninitialised entry cannot send the CPU to address 0.
+            //
+            // SAFETY: ring 0, before any AP is started, with the LAPIC up for
+            // IPI delivery; the handler is the kernel's own C body.
+            arch_x86_64::apic::set_sched_ipi_handler(sched_ipi_c_handler);
+            let sched_entry = arch_x86_64::apic::sched_ipi_entry as *const () as u64;
+            (*arch_x86_64::idt::IDT.get()).set_handler(
+                arch_x86_64::apic::IPI_VECTOR_SCHED as usize,
+                sched_entry,
+                0,
+                0,
+            );
             let ipi_noop = arch_x86_64::asm::ipi_noop_entry as *const () as u64;
             for vector in [
-                arch_x86_64::apic::IPI_VECTOR_SCHED,
                 arch_x86_64::apic::IPI_VECTOR_HALT,
                 arch_x86_64::apic::IPI_VECTOR_TLB,
                 0xFF,
@@ -602,6 +644,39 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
             if online != ncpus {
                 serial_write("SMP: WARNING: not all CPUs came online; continuing on the BSP\n");
             }
+
+            // Send one schedule IPI to every AP that came online and wait for
+            // each to take it. This proves the swapgs-aware entry, the handler
+            // registration and the LAPIC EOI path work before the scheduler
+            // increment puts real work behind the vector.
+            let started = online.saturating_sub(1);
+            let mut acked = 0u32;
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                let Some(&hw) = hw_ids.get(cpu as usize) else {
+                    continue;
+                };
+                // SAFETY: the LAPIC is enabled for IPI delivery and `hw` is this
+                // CPU's hardware APIC id from the MADT.
+                if !unsafe { arch_x86_64::apic::send_ipi(hw, arch_x86_64::apic::IPI_VECTOR_SCHED) }
+                {
+                    continue;
+                }
+                if wait_ipi_alive(cpu) {
+                    acked += 1;
+                } else {
+                    serial_write("SMP: cpu ");
+                    serial_write_u64_dec(cpu as u64);
+                    serial_write(" did not acknowledge the schedule IPI\n");
+                }
+            }
+            serial_write("SMP: ipi ");
+            serial_write_u64_dec(acked as u64);
+            serial_write("/");
+            serial_write_u64_dec(started as u64);
+            serial_write(" CPUs acked\n");
         }
 
         let next_proc = unsafe { boot_init::enqueue_and_start(&boot_cfg, first_proc) };
