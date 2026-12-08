@@ -1213,7 +1213,7 @@ fn table() -> Vec<Gate> {
         g_cpus(
             2,
             "smp",
-            &["x86"],
+            X86_RISCV,
             Seconds::Fixed(120),
             EMBEDDED_256,
             Action::Suite {
@@ -1322,6 +1322,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("c-direct", "x86"),
     ("qemu", "riscv64"),
     ("boot", "riscv64"),
+    ("smp", "riscv64"),
     ("fork", "riscv64"),
     ("waitid", "riscv64"),
     ("writeback", "riscv64"),
@@ -1974,6 +1975,12 @@ fn suite_command(root: &Path, arch: &Arch, kind: SuiteKind, cpus: u32) -> Comman
                     "-no-reboot",
                 ]);
             }
+            // Only the SMP gate asks for more than one CPU, so a single-CPU
+            // suite keeps the exact QEMU line it had before. RISC-V discovers
+            // the extra harts from the DTB QEMU generates for `-smp`.
+            if cpus > 1 {
+                command.arg("-smp").arg(cpus.to_string());
+            }
             if kind == SuiteKind::Boot {
                 command.args(["-global", "virtio-mmio.force-legacy=off"]);
                 add_disk_virtio(&mut command, root, arch);
@@ -2274,17 +2281,28 @@ mod tests {
     fn the_smp_gate_asks_qemu_for_two_cpus() {
         let gate = find("smp").expect("the smp gate exists");
         assert_eq!(gate.cpus, 2);
-        let arch = arch::resolve("x86").unwrap();
-        let words = command_words(&suite_command(Path::new("root"), arch, SuiteKind::Boot, gate.cpus));
-        assert!(words.contains(&"-smp".to_string()));
-        assert!(words.contains(&"2".to_string()));
+        assert!(gate.arches.contains(&"riscv64"));
+        for name in ["x86", "riscv64"] {
+            let arch = arch::resolve(name).unwrap();
+            let words = command_words(&suite_command(
+                Path::new("root"),
+                arch,
+                SuiteKind::Boot,
+                gate.cpus,
+            ));
+            assert!(words.contains(&"-smp".to_string()), "{name} lacks -smp");
+            assert!(words.contains(&"2".to_string()), "{name} lacks the CPU count");
+        }
     }
 
     #[test]
     fn a_single_cpu_suite_leaves_the_qemu_line_unchanged() {
-        let arch = arch::resolve("x86").unwrap();
-        let words = command_words(&suite_command(Path::new("root"), arch, SuiteKind::Boot, 1));
-        assert!(!words.contains(&"-smp".to_string()));
+        for name in ["x86", "riscv64"] {
+            let arch = arch::resolve(name).unwrap();
+            let words =
+                command_words(&suite_command(Path::new("root"), arch, SuiteKind::Boot, 1));
+            assert!(!words.contains(&"-smp".to_string()), "{name} gained -smp");
+        }
     }
 
     #[test]

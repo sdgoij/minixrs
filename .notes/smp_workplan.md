@@ -51,8 +51,8 @@ the workspace gate after each wave.
 | SMP-014a | M2 | x86 AP trampoline blob (built at 0x8000), mailbox layout, INIT/SIPI ICR delivery, sysretq `swapgs` | `crates/arch-x86_64/src/ap_trampoline.rs` (new), `crates/kernel-boot/src/ap_trampoline.S` (new), `crates/kernel-boot/src/ap_trampoline.ld` (new), `crates/kernel-boot/src/ap_trampoline.rs` (new), `crates/kernel-boot/build.rs`, `crates/kernel-boot/src/lib.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/lib.rs` | SMP-013b | done |
 | SMP-014b | M2 | x86 `ap_entry`/`start_cpu`, `smp_init` boot wiring, ready handshake, `-smp N` gate | `crates/arch-x86_64/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/kernel/src/smp.rs`, `crates/xtask/src/gate.rs` | SMP-014a | done |
 | SMP-014c | M2 | Dynamically allocated AP kernel/IST stacks (restore the pre-SMP static footprint) | `crates/arch-x86_64/src/lib.rs`, `crates/kernel-boot/src/ap_trampoline.rs` | SMP-014b | done |
-| SMP-015 | M3 | riscv DTB CPU enumeration | `crates/arch-common/src/fdt.rs`, `crates/arch-riscv64/src/hal.rs` | SMP-007 | queued |
-| SMP-016 | M3 | riscv SBI HSM/IPI, AP entry, per-hart init | `crates/arch-riscv64/src/sbi.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/arch-riscv64/src/cpulocals.rs` | SMP-015 | queued |
+| SMP-015 | M3 | riscv DTB CPU enumeration | `crates/arch-common/src/fdt.rs`, `crates/arch-riscv64/src/hal.rs` | SMP-007 | done |
+| SMP-016 | M3 | riscv SBI HSM/IPI, AP entry, per-hart init | `crates/arch-riscv64/src/sbi.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-015 | done |
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | queued |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-007 | queued |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/kernel-boot/src/aarch64.rs`, `crates/arch-aarch64/src/exception.rs` | SMP-018 | queued |
@@ -196,6 +196,47 @@ scratch register that would clobber a syscall argument.
   qemu`/`gate fileread --arch x86` pass, and `cargo xtask gate-arches` prints
   `every arch gate passed`. M2 is complete and is committed at the milestone
   boundary. M3 (riscv64) is next.
+- 2026-12-08: M3 started. SMP-015 (DTB `/cpus/cpu@N` enumeration) is done: a
+  path-aware `parse_fdt_cpus` in `arch-common/src/fdt.rs` records each CPU's
+  `reg` as `hw_id` and its `status`, with a pointer wrapper for the boots and
+  six host tests (dense strings, nested child, disabled CPU, 2-cell reg).
+  `cargo test -p arch-common` is 89 passed, clippy clean. SMP-016 is next.
+- 2026-12-08: SMP-016 reported green. riscv64 APs come online under `-smp 2`.
+  `arch-riscv64/src/sbi.rs` gained the HSM (`hart_start`, `hart_status`) and
+  IPI (`send_ipi`) calls and the `SBI_ERR_ALREADY_STARTED` constant;
+  `kernel-boot/src/riscv64.rs` gained the `AP_STACK_TOP` table, a naked
+  `ap_entry` that installs the logical CPU's stack before any Rust call, an
+  `ap_main` that enables the shared boot page table, installs `stvec` and
+  `sscratch`, marks the CPU ready and halts with SIE clear, and `start_aps`, a
+  frame-allocator 64 KiB stack per AP plus a five-second `rdtime`-bounded
+  ready poll. The BSP half enumerates `/cpus`, assigns logical 0 to the hart
+  `kmain` received and 1.. to the others, and probes `hart_status` so a
+  platform without HSM falls back to uniprocessor with a named warning. The
+  generic `smp` gate now runs on riscv64 (`-smp 2` on the QEMU line).
+  Validation: `gate smp --arch riscv64` prints `SMP: discovered 2 CPUs`,
+  `SMP: 2/2 CPUs online` and `ALL TESTS PASSED`; `gate boot --arch riscv64`
+  prints `SMP: device tree advertises no additional CPUs; running
+  uniprocessor`, `SMP: 1/1 CPUs online` and passes; `gate smp --arch x86`
+  still passes; workspace tests all ok (arch-common 89, kernel 436, xtask 221),
+  clippy clean, `just check` green. S-mode `mhartid` is unreadable and was
+  deliberately not used: the AP takes its logical id from the HSM `opaque`
+  argument, and `cpulocals::current_cpu_index()` stays 0 until M5 needs a
+  per-CPU identity for the scheduler.
+- 2026-12-08: supervisor validation of M3. `gate smp --arch riscv64`,
+  `gate boot --arch riscv64`, `gate smp --arch x86`, `gate fileread --arch
+  riscv64` and `gate c-direct --arch riscv64` all pass; workspace tests, clippy
+  and `just check` are green. `cargo xtask gate-arches` runs the riscv `qemu`,
+  `boot`, `smp`, `fork`, `waitid`, `writeback`, `winprobe`, `procfs`, `burst`,
+  `ttytimeout`, `pipeblock` and `threads` gates, then stops at `coreutils-minix
+  --arch riscv64`. That gate is a documented pre-existing failure: KNOWN_ISSUES
+  item 84 records that the same gate fails at the `tee` step with item 79's
+  EPIPE and blocks `test-arches` on riscv64. It is layout-sensitive (M2 passed
+  by luck; M3's riscv code shifts the kernel image, and the failing step varies
+  between `cat | wc -l` and `ls | head`), and the aarch64 `coreutils-minix` gate
+  passes on the same tree, so the SMP work is not the cause. M3 is committed on
+  the SMP gates and the riscv gates up to the known-red fixture. SMP-017 (PLIC
+  per-hart contexts and IPI dispatch) stays queued with M5, when APs run the
+  scheduler; M4 (aarch64) is next.
 
 ## SMP-014 design note
 

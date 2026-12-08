@@ -10,6 +10,8 @@ use kernel_boot::boot_abort;
 #[cfg(feature = "integration-tests")]
 use kernel_boot::serial_putc;
 use kernel_boot::serial_write;
+#[cfg(not(feature = "integration-tests"))]
+use kernel_boot::serial_write_u64_dec;
 
 // _start entry point — called by QEMU/OpenSBI.
 // a0 = hart ID, a1 = DTB pointer.
@@ -47,6 +49,163 @@ _start:
 
 // BSS and initramfs symbols are defined by the custom linker script
 // (tools/minix-raw-riscv64.ld).
+
+/// Kernel stack tops for the application processors, one per logical CPU and
+/// filled by the BSP before `sbi_hart_start`.
+///
+/// The AP entry reads this table with paging still disabled, so the address of
+/// the array is its link (physical) address and the stored tops are physical
+/// addresses from the frame allocator. QEMU virt maps RAM starting at 2 GiB
+/// identity, which the boot page table carries as a 1 GiB leaf.
+#[cfg(not(feature = "integration-tests"))]
+static AP_STACK_TOP: [core::sync::atomic::AtomicU64; arch_riscv64::cpulocals::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; arch_riscv64::cpulocals::MAX_CPUS];
+
+/// Entry point SBI's HSM `hart_start` jumps to.
+///
+/// SBI enters here in S-mode with `a0 = hart id`, `a1 = opaque` (the logical id
+/// the BSP passed), the MMU off and `sstatus.SIE = 0`. It must not run `_start`,
+/// which clears BSS, so it installs this logical CPU's stack from
+/// [`AP_STACK_TOP`] as the first instruction that touches memory.
+#[cfg(not(feature = "integration-tests"))]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+unsafe extern "C" fn ap_entry() -> ! {
+    core::arch::naked_asm!(
+        "la      t0, {stacks}",
+        "slli    t1, a1, 3",
+        "add     t0, t0, t1",
+        "ld      sp, 0(t0)",
+        "call    {main}",
+        "1:",
+        "wfi",
+        "j       1b",
+        stacks = sym AP_STACK_TOP,
+        main = sym ap_main,
+    );
+}
+
+/// Per-hart setup an application processor runs before it halts.
+///
+/// The logical id is authoritative here: S-mode cannot read `mhartid` (an
+/// M-mode CSR), and the BSP put the logical id in `opaque` precisely so the AP
+/// does not need a hart-to-logical mapping. A correct S-mode identity is only
+/// needed once APs run the scheduler (M5).
+#[cfg(not(feature = "integration-tests"))]
+extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
+    // The hart id is informational: every generic table indexes by logical id.
+    let _ = hart;
+
+    // SAFETY: `ap_entry` set `sp` from AP_STACK_TOP before this call, and each
+    // operation below is ring-S setup for this hart. The MMU is still off, so
+    // this code, its stack and the statics are reached at identity (physical)
+    // addresses.
+    unsafe {
+        let root = arch_riscv64::BOOT_CR3.load(core::sync::atomic::Ordering::Relaxed);
+        if root != 0 {
+            // The AP shares the BSP's boot page table: kernel text, the physmap
+            // and this hart's stack are identity mapped in it.
+            arch_riscv64::boot::enable_mmu(root);
+        }
+
+        // The S-mode trap entry builds its frame below the interrupted SP and
+        // uses sscratch for the interrupted t0 slot. This hart has no timer or
+        // IPI handler in this milestone, so a trap is a programming error, but
+        // installing the vector keeps a stray one from jumping to address 0.
+        let trap_vec = arch_riscv64::trap_asm::trap_vector_addr();
+        core::arch::asm!("csrw stvec, {addr}", addr = in(reg) trap_vec, options(nomem, nostack));
+        let sp: u64;
+        core::arch::asm!("mv {sp}, sp", sp = out(reg) sp, options(nomem, nostack));
+        core::arch::asm!("csrw sscratch, {sp}", sp = in(reg) sp, options(nomem, nostack));
+    }
+
+    kernel::smp::ap_mark_ready(logical as u32);
+
+    // No process is assigned to this hart and neither `sie` nor
+    // `sstatus.SIE` is set, so nothing can wake it until M5 runs the scheduler
+    // here. Halting keeps a stray interrupt from being taken on an AP with no
+    // handler.
+    loop {
+        // SAFETY: `wfi` waits for an interrupt; with SIE clear it resumes only
+        // for a debugger or an M-mode-injected interrupt.
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack));
+        }
+    }
+}
+
+/// Start the discovered application processors and return how many CPUs are
+/// online, counting the BSP.
+///
+/// `hw_ids[logical]` is each CPU's hart id, with index 0 the BSP. Each AP gets
+/// a 64 KiB kernel stack from the frame allocator, then `sbi_hart_start` enters
+/// [`ap_entry`] on it. A hart that cannot be started, or does not mark itself
+/// ready before the bounded timeout, is skipped so the boot continues on the
+/// CPUs that did come up.
+#[cfg(not(feature = "integration-tests"))]
+fn start_aps(ncpus: u32, hw_ids: &[u64]) -> u32 {
+    /// 16 pages = 64 KiB, matching the BSP's boot stack.
+    const STACK_PAGES: usize = 16;
+    /// QEMU virt's timebase is 10 MHz (the assumption `clint::init_timer`
+    /// encodes), so this is a five-second bound: a hart that has not marked
+    /// itself ready by then is not going to.
+    const READY_TIMEOUT_TICKS: u64 = 50_000_000;
+
+    let mut online = 1u32;
+
+    for cpu in 1..ncpus {
+        let Some(&hart) = hw_ids.get(cpu as usize) else {
+            continue;
+        };
+
+        let Some(stack) = arch_riscv64::alloc::alloc_phys_contig(STACK_PAGES) else {
+            serial_write("SMP: cpu ");
+            serial_write_u64_dec(cpu as u64);
+            serial_write(" stack unavailable; skipping\n");
+            continue;
+        };
+        // The caller clamps `ncpus` to MAX_CPUS, so `cpu` is in bounds. The
+        // stored top is a physical address, which the BSP's identity map also
+        // makes the address `ap_entry` reads with the AP's MMU off.
+        AP_STACK_TOP[cpu as usize].store(
+            stack + (STACK_PAGES as u64) * 4096,
+            core::sync::atomic::Ordering::Release,
+        );
+        // Publish the stack top before the hart can be entered.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        let entry = ap_entry as *const () as u64;
+        // SAFETY: `entry` is this kernel's own `ap_entry` at its link (physical)
+        // address, and `hart` came from the device tree's enabled CPU list.
+        if let Err(err) = unsafe { arch_riscv64::sbi::hart_start(hart, entry, cpu as u64) } {
+            serial_write("SMP: hart ");
+            serial_write_u64_dec(hart);
+            serial_write(" did not start (SBI ");
+            serial_write_u64_dec(err);
+            serial_write("); skipping\n");
+            continue;
+        }
+
+        let start = arch_riscv64::clint::read_time();
+        let mut ready = false;
+        while arch_riscv64::clint::read_time().wrapping_sub(start) < READY_TIMEOUT_TICKS {
+            if kernel::smp::cpu_is_ready(cpu) {
+                ready = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if ready {
+            online += 1;
+        } else {
+            serial_write("SMP: cpu ");
+            serial_write_u64_dec(cpu as u64);
+            serial_write(" did not come online\n");
+        }
+    }
+
+    online
+}
 
 /// RISC-V64 kernel main entry.
 ///
@@ -686,6 +845,79 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
                 serial_write("  SV39 enabled\n");
             } else {
                 boot_abort("boot page table");
+            }
+        }
+
+        // Bring up the other harts. Discovery is the device tree's /cpus node
+        // and the start mechanism is the SBI HSM extension; any missing piece
+        // leaves the system on the BSP rather than waiting for a hart that
+        // will never start. The BSP is the hart `kmain` received, which holds
+        // logical id 0.
+        {
+            let bsp_hart = hart_id;
+            let mut ncpus: u32 = 1;
+            let mut hw_ids = [bsp_hart; arch_riscv64::cpulocals::MAX_CPUS];
+
+            // A platform without HSM cannot start a secondary hart. Asking for
+            // the BSP's own status is the cheapest availability test and starts
+            // nothing.
+            if arch_riscv64::sbi::hart_status(bsp_hart).is_err() {
+                serial_write("SMP: SBI HSM unavailable; running uniprocessor\n");
+            } else {
+                // SAFETY: `dtb_ptr` is the FDT pointer OpenSBI handed `kmain`;
+                // its header and `totalsize` bytes are still readable here.
+                let parsed =
+                    unsafe { arch_common::fdt::parse_fdt_cpus_ptr(dtb_ptr as *const u8) };
+                if let Some(cpus) = parsed {
+                    let cap =
+                        arch_riscv64::cpulocals::MAX_CPUS.min(kernel::smp::CONFIG_MAX_CPUS);
+                    let mut extras = 0usize;
+                    for cpu in cpus.cpus.iter().take(cpus.count) {
+                        if !cpu.enabled || cpu.hw_id == bsp_hart {
+                            continue;
+                        }
+                        if 1 + extras >= cap {
+                            break;
+                        }
+                        hw_ids[1 + extras] = cpu.hw_id;
+                        extras += 1;
+                    }
+                    if extras == 0 {
+                        serial_write(
+                            "SMP: device tree advertises no additional CPUs; running uniprocessor\n",
+                        );
+                    } else {
+                        ncpus = (1 + extras) as u32;
+                    }
+                } else {
+                    serial_write("SMP: no device tree; running uniprocessor\n");
+                }
+            }
+
+            serial_write("SMP: discovered ");
+            serial_write_u64_dec(ncpus as u64);
+            serial_write(" CPUs\n");
+
+            // SAFETY: called once on the BSP during boot, before any AP runs;
+            // `ncpus` was clamped to MAX_CPUS above.
+            if unsafe { kernel::smp::smp_init_with(ncpus, 0) }.is_err() {
+                serial_write("SMP: init failed; running uniprocessor\n");
+                ncpus = 1;
+                // SAFETY: same BSP-only, before-AP precondition as above.
+                if unsafe { kernel::smp::smp_init_with(1, 0) }.is_err() {
+                    serial_write("SMP: uniprocessor init failed\n");
+                }
+            }
+
+            let online = start_aps(ncpus, &hw_ids);
+
+            serial_write("SMP: ");
+            serial_write_u64_dec(online as u64);
+            serial_write("/");
+            serial_write_u64_dec(ncpus as u64);
+            serial_write(" CPUs online\n");
+            if online != ncpus {
+                serial_write("SMP: WARNING: not all CPUs came online; continuing on the BSP\n");
             }
         }
 
