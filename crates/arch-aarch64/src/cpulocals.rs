@@ -1,8 +1,8 @@
 //! Per-CPU local storage for AArch64.
 //!
-//! The storage is an array indexed by logical CPU id. Milestone M0 keeps every
-//! access on logical CPU 0, the boot CPU; the TPIDR_EL1 lookup and the AP
-//! bring-up that gives each core its own entry arrive in milestone M4.
+//! The storage is an array indexed by logical CPU id. Each CPU points TPIDR_EL1
+//! at its own entry, and [`current_cpu_index`] reads the logical id back from
+//! that entry, so every accessor here resolves to the calling CPU's block.
 
 #![cfg(target_arch = "aarch64")]
 
@@ -65,12 +65,58 @@ pub static PERCPU: [BootCpuStorageCell; MAX_CPUS] = [const {
     })
 }; MAX_CPUS];
 
+/// Read the per-CPU storage pointer from TPIDR_EL1.
+///
+/// The register is 0 before [`init_cpulocals`] runs on the boot CPU, so the
+/// caller must treat 0 as "not yet stamped".
+fn tpidr_el1() -> u64 {
+    let value: u64;
+    // SAFETY: TPIDR_EL1 is readable at EL1 and holds either 0 or a pointer this
+    // crate installed into `PERCPU`.
+    unsafe {
+        core::arch::asm!("mrs {v}, tpidr_el1", v = out(reg) value, options(nomem, nostack));
+    }
+    value
+}
+
 /// Logical index of the calling CPU.
 ///
-/// Milestone M4 replaces this constant with the TPIDR_EL1 to logical id
-/// mapping.
+/// Reads TPIDR_EL1, which points at this CPU's [`PerCpuStorage`], and returns
+/// the `cpu_id` stamped there. Before the boot CPU runs [`init_cpulocals`] the
+/// register is 0, so this returns 0 (the boot CPU).
 pub fn current_cpu_index() -> usize {
-    0
+    let storage = tpidr_el1();
+    if storage == 0 {
+        return 0;
+    }
+    // SAFETY: TPIDR_EL1 was set to a `PERCPU` entry by `init_cpulocals` on the
+    // BSP or by `ap_main` on an AP, so it is a valid `PerCpuStorage`. Volatile
+    // because the owning CPU may stamp `cpu_id` concurrently.
+    let cpu_id = unsafe {
+        core::ptr::read_volatile(core::ptr::addr_of!((*(storage as *const PerCpuStorage)).cpu_id))
+    };
+    cpu_id as usize
+}
+
+/// Stamp logical CPU `cpu`'s id into its [`PerCpuStorage`].
+///
+/// Called once per CPU during init, after TPIDR_EL1 points at that entry, so
+/// [`current_cpu_index`] returns the right id from then on.
+///
+/// # Safety
+///
+/// Must be called on the CPU that owns `cpu`'s storage, with `cpu` below
+/// [`MAX_CPUS`]; an out-of-range id is ignored.
+pub unsafe fn set_cpu_id(cpu: usize) {
+    // SAFETY: `percpu` is the same block TPIDR_EL1 addresses; a null result
+    // means `cpu` is out of range and is ignored rather than dereferenced.
+    let storage = unsafe { percpu(cpu) };
+    if storage.is_null() {
+        return;
+    }
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*storage).cpu_id), cpu as u32);
+    }
 }
 
 /// Pointer to the storage for `cpu`, or null when `cpu` is out of range.
@@ -102,8 +148,24 @@ pub fn run_q_tail_ptr() -> *mut [*mut core::ffi::c_void; NR_SCHED_QUEUES] {
     unsafe { core::ptr::addr_of_mut!((*storage).run_q_tail) }
 }
 
-/// Initialize per-CPU storage (no-op on uniprocessor).
-pub unsafe fn init_cpulocals() {}
+/// Initialize per-CPU storage for the boot CPU.
+///
+/// Points TPIDR_EL1 at CPU 0's entry and stamps its id, so the identity is
+/// available before any interrupt or IPC path reads it. At `-smp 1` this is the
+/// only CPU that reaches it, and the BSP keeps returning 0.
+///
+/// # Safety
+///
+/// Must be called exactly once on the boot CPU, before any accessor that reads
+/// the current CPU's identity.
+pub unsafe fn init_cpulocals() {
+    // SAFETY: CPU 0 is always in range, so `percpu(0)` is non-null.
+    let storage = unsafe { percpu(0) };
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*storage).cpu_id), 0);
+        core::arch::asm!("msr tpidr_el1, {v}", v = in(reg) storage as u64, options(nomem, nostack));
+    }
+}
 
 /// Set the current process pointer.
 ///

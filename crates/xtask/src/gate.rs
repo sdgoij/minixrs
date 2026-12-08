@@ -35,6 +35,7 @@ const QMP: &str = "tcp:127.0.0.1:4447,server=on,wait=off";
 const ALL: &[&str] = &["x86", "riscv64", "aarch64"];
 const X86_ONLY: &[&str] = &["x86"];
 const X86_RISCV: &[&str] = &["x86", "riscv64"];
+const X86_AARCH64: &[&str] = &["x86", "aarch64"];
 
 /// The shared userspace scenario. One file, read by this driver, the image boot
 /// on every arch, and the wasm harness.
@@ -1225,7 +1226,7 @@ fn table() -> Vec<Gate> {
         g_cpus(
             2,
             "smp-ipi",
-            X86_ONLY,
+            X86_AARCH64,
             Seconds::Fixed(120),
             EMBEDDED_256,
             Action::Suite {
@@ -1355,6 +1356,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("qemu", "aarch64"),
     ("boot", "aarch64"),
     ("smp", "aarch64"),
+    ("smp-ipi", "aarch64"),
     ("fork", "aarch64"),
     ("waitid", "aarch64"),
     ("writeback", "aarch64"),
@@ -2317,16 +2319,18 @@ mod tests {
     fn the_smp_ipi_gate_asks_qemu_for_two_cpus() {
         let gate = find("smp-ipi").expect("the smp-ipi gate exists");
         assert_eq!(gate.cpus, 2);
-        assert_eq!(gate.arches, X86_ONLY);
-        let arch = arch::resolve("x86").unwrap();
-        let words = command_words(&suite_command(
-            Path::new("root"),
-            arch,
-            SuiteKind::Boot,
-            gate.cpus,
-        ));
-        assert!(words.contains(&"-smp".to_string()), "x86 lacks -smp");
-        assert!(words.contains(&"2".to_string()), "x86 lacks the CPU count");
+        assert_eq!(gate.arches, X86_AARCH64);
+        for name in ["x86", "aarch64"] {
+            let arch = arch::resolve(name).unwrap();
+            let words = command_words(&suite_command(
+                Path::new("root"),
+                arch,
+                SuiteKind::Boot,
+                gate.cpus,
+            ));
+            assert!(words.contains(&"-smp".to_string()), "{name} lacks -smp");
+            assert!(words.contains(&"2".to_string()), "{name} lacks the CPU count");
+        }
     }
 
     #[test]

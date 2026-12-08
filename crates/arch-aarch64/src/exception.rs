@@ -81,11 +81,15 @@ pub type TimerCallback = unsafe fn(&mut [u8; 288]);
 /// Callback for page faults. Returns 0 on success (handled), -1 on failure.
 pub type PageFaultHandler = unsafe fn(u64, u32) -> i32;
 
+/// Callback for a schedule IPI (GIC SGI 0).
+pub type SchedIpiCallback = unsafe fn();
+
 static mut SYSCALL_HANDLER: Option<SyscallHandler> = None;
 static mut POST_SYSCALL_HOOK: Option<PostSyscallHook> = None;
 static mut UART_INPUT_CB: Option<UartInputCallback> = None;
 static mut TIMER_CB: Option<TimerCallback> = None;
 static mut PF_HANDLER: Option<PageFaultHandler> = None;
+static mut SCHED_IPI_CB: Option<SchedIpiCallback> = None;
 
 pub fn register_syscall_handler(handler: SyscallHandler) {
     unsafe {
@@ -114,6 +118,19 @@ pub fn register_timer_callback(cb: TimerCallback) {
 pub fn register_page_fault_handler(handler: PageFaultHandler) {
     unsafe {
         PF_HANDLER = Some(handler);
+    }
+}
+
+/// Register the function to run when SGI 0 (the schedule IPI) arrives.
+///
+/// # Safety
+///
+/// Must be called before any CPU can take SGI 0, and the handler must be safe
+/// to run on any CPU in interrupt context. The IRQ handler retires the GIC
+/// interrupt itself, so the callback must not write `GICC_EOIR`.
+pub unsafe fn set_sched_ipi_handler(cb: SchedIpiCallback) {
+    unsafe {
+        SCHED_IPI_CB = Some(cb);
     }
 }
 
@@ -505,35 +522,77 @@ el1_irq_handler:
 "#
 );
 
+/// GIC INTIDs this handler dispatches.
+const INTID_SGI_SCHED: u32 = 0;
+const INTID_PPI_TIMER: u32 = 30;
+const INTID_SPI_UART: u32 = 33;
+/// IAR's spurious marker: no active interrupt to end.
+const INTID_SPURIOUS: u32 = 1023;
+
 /// C-level IRQ handler called from assembly.
+///
+/// Reads `GICC_IAR` to learn which interrupt fired, dispatches it, then writes
+/// `GICC_EOIR` so the CPU interface can present the next one. An SGI 0 is the
+/// schedule IPI, PPI 30 is the generic timer, and SPI 33 is the UART.
 ///
 /// # Safety
 ///
-/// Called from assembly IRQ handler with frame pointer in x0.
-/// C-level IRQ handler called from assembly.
+/// Called from the assembly IRQ entry with the frame pointer in x0.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn el1_irq_handler_c(_frame: *mut u8) {
-    // Timer IRQ: acknowledge via system registers (no GIC MMIO needed).
-    // This avoids page table issues with device MMIO at 0x08000000.
-    unsafe {
-        crate::timer::timer_irq_ack();
+unsafe extern "C" fn el1_irq_handler_c(frame: *mut u8) {
+    let intid = crate::gic::iar();
+
+    match intid {
+        INTID_SGI_SCHED => {
+            // The schedule IPI. The registered handler credits this CPU's
+            // slot; the EOIR below retires the interrupt.
+            if let Some(cb) = unsafe { SCHED_IPI_CB } {
+                unsafe { cb() };
+            }
+        }
+        INTID_PPI_TIMER => {
+            // The generic timer is acknowledged through its own system
+            // registers; the GIC in-service bit is retired by the EOIR below.
+            // SAFETY: the timer PPI fired, so rearming it is this CPU's job.
+            unsafe { crate::timer::timer_irq_ack() };
+        }
+        INTID_SPI_UART => {
+            // Drained by the UART poll below, which runs on every IRQ.
+        }
+        _ => {}
+    }
+
+    // Retire a real INTID. 1023 is the spurious marker and has no active
+    // interrupt, so ending it would drop the wrong one.
+    if intid != INTID_SPURIOUS {
+        // SAFETY: `intid` came from the IAR above, so it names the interrupt
+        // this CPU has active and must retire.
+        unsafe { crate::gic::eoir(intid) };
     }
 
     // Poll the UART on every IRQ (the timer fires continuously, so this
     // effectively feeds the ser_input ring on each tick). The ring is the
     // single input source for read_blocking; polling the UART there instead
     // would race with this producer and reorder/drop bytes under burst
-    // (piped) input. Mirrors the RISC-V timer-tick input poll.
-    if let Some(cb) = unsafe { UART_INPUT_CB } {
+    // (piped) input. Mirrors the RISC-V timer-tick input poll. Only the BSP
+    // drains the console: an AP that takes an SGI must not also read the
+    // UART, or the two CPUs race on the data register.
+    if crate::cpulocals::current_cpu_index() == 0
+        && let Some(cb) = unsafe { UART_INPUT_CB }
+    {
         while let Some(byte) = crate::hal::poll_console() {
             unsafe { cb(byte) };
         }
     }
 
-    // Notify the scheduler.
-    if let Some(cb) = unsafe { TIMER_CB } {
-        let frame_slice = unsafe { core::slice::from_raw_parts_mut(_frame, 288) };
-        unsafe { cb(frame_slice.try_into().unwrap()) };
+    // Run the scheduler tick only on the timer PPI. An SGI is a cross-CPU
+    // wakeup, not a clock edge, and the APs have no timer started, so treating
+    // one as a tick would double-count time and run `pick_proc` off the BSP.
+    if intid == INTID_PPI_TIMER {
+        if let Some(cb) = unsafe { TIMER_CB } {
+            let frame_slice = unsafe { core::slice::from_raw_parts_mut(frame, 288) };
+            unsafe { cb(frame_slice.try_into().unwrap()) };
+        }
     }
 }
 

@@ -181,7 +181,7 @@ pub fn max_cpus() -> usize {
 
 /// Logical id of the calling CPU.
 ///
-/// Milestone M4 replaces the constant mapping with the TPIDR_EL1 lookup.
+/// Resolved through TPIDR_EL1 to this CPU's `PerCpuStorage` entry.
 pub fn current_cpu_id() -> u32 {
     crate::cpulocals::current_cpu_index() as u32
 }

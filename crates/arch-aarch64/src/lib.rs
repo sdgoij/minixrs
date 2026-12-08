@@ -21,6 +21,8 @@ pub mod exception;
 pub mod fork;
 pub mod frame;
 #[cfg(target_arch = "aarch64")]
+pub mod gic;
+#[cfg(target_arch = "aarch64")]
 pub mod hal;
 pub mod mcontext;
 pub mod param;

@@ -205,26 +205,43 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
         );
     }
 
-    // Point TPIDR_EL1 at this CPU's storage for M5; TPIDR_EL0 stays the user
-    // thread pointer.
+    // Point TPIDR_EL1 at this CPU's storage and stamp the logical id, so
+    // `current_cpu_index()` (and every accessor built on it) resolves to this
+    // CPU. TPIDR_EL0 stays the user thread pointer.
     // SAFETY: `logical` is below MAX_CPUS (the BSP clamped the count), so
     // `percpu` is non-null.
     let storage = unsafe { arch_aarch64::cpulocals::percpu(logical as usize) };
     unsafe {
         core::arch::asm!("msr tpidr_el1, {v}", v = in(reg) storage as u64, options(nomem, nostack));
     }
-
-    // Mask interrupts, publish this CPU as ready, then halt. Nothing wakes the
-    // AP in this milestone: no process is assigned to it and the scheduler runs
-    // only on logical CPU 0, so `wfe` (with DAIF masked) parks it until M5
-    // installs a per-CPU wakeup.
+    // SAFETY: TPIDR_EL1 now points at this CPU's storage, and `logical` is in
+    // range, so this stamps its own id.
     unsafe {
-        core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+        arch_aarch64::cpulocals::set_cpu_id(logical as usize);
     }
+
+    // The CPU interface is banked per PE, so this AP enables its own before it
+    // can take an SGI. The distributor's SGI 0 enable is shared; the BSP set it
+    // in `enable_gic`, and repeating it here is a harmless no-op.
+    // SAFETY: the AP has the boot page table live, so the physmap maps the GIC.
+    unsafe {
+        arch_aarch64::gic::enable_cpu_interface();
+        arch_aarch64::gic::enable_sgi(0);
+    }
+
+    // Publish this CPU before unmasking interrupts, so the BSP cannot send the
+    // schedule IPI until this AP is ready to take it. A pending SGI is queued in
+    // the GIC and delivered as soon as IRQ is unmasked.
     kernel::smp::ap_mark_ready(logical as u32);
+
+    // Unmask IRQ (leave FIQ/SError masked) and park. The schedule IPI (SGI 0)
+    // is the only wakeup: this AP's timer is not started, so `wfe` stays until
+    // an SGI arrives and the IRQ entry runs `el1_irq_handler_c`.
+    unsafe {
+        core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
+    }
     loop {
-        // SAFETY: `wfe` waits for an event; with DAIF masked it resumes only
-        // for a debugger or an explicit `sev`.
+        // SAFETY: `wfe` waits for an event; with IRQ unmasked an SGI wakes it.
         unsafe {
             core::arch::asm!("wfe", options(nomem, nostack));
         }
@@ -314,6 +331,23 @@ fn start_aps(ncpus: u32, mpidrs: &[u64], method: arch_common::fdt::PsciMethod) -
     }
 
     online
+}
+
+/// Poll `smp_ipi_alive_count(cpu)` until the AP has taken the schedule IPI or
+/// the spin budget runs out. Bounded so a CPU that never acknowledges fails the
+/// gate instead of hanging the boot.
+#[cfg(not(feature = "integration-tests"))]
+fn wait_ipi_alive(cpu: u32) -> bool {
+    // A couple hundred million spin iterations: long enough for an AP still in
+    // its bring-up tail, short enough that a dead AP fails quickly.
+    const SPIN_LIMIT: u32 = 200_000_000;
+    for _ in 0..SPIN_LIMIT {
+        if kernel::smp::smp_ipi_alive_count(cpu) >= 1 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    kernel::smp::smp_ipi_alive_count(cpu) >= 1
 }
 
 /// Cap on the boot device tree this kernel will copy. QEMU reports a padded
@@ -819,6 +853,18 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
     }
     arch_aarch64::exception::register_timer_callback(aarch64_timer_callback);
 
+    // Schedule-IPI body: SGI 0 arrives on the target AP, whose GIC dispatch
+    // credits that AP's slot through `smp_ipi_alive`. The IRQ handler retires
+    // the GIC interrupt after this returns.
+    unsafe fn aarch64_sched_ipi_handler() {
+        kernel::smp::smp_ipi_alive();
+    }
+    // SAFETY: registered once on the BSP before any AP is started; the handler
+    // only touches the per-CPU IPI counter.
+    unsafe {
+        arch_aarch64::exception::set_sched_ipi_handler(aarch64_sched_ipi_handler);
+    }
+
     // Register page fault handler.
     unsafe fn aarch64_pf_handler(fault_addr: u64, error_code: u32) -> i32 {
         unsafe { kernel::vm::handle_page_fault(fault_addr, error_code) }
@@ -1008,6 +1054,36 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
             if online != ncpus {
                 serial_write("SMP: WARNING: not all CPUs came online; continuing on the BSP\n");
             }
+
+            // Send one schedule IPI to every AP that came online and wait for
+            // each to take it. This proves the per-CPU identity (TPIDR_EL1),
+            // the GICv2 SGI route and the IAR/EOIR dispatch before the
+            // scheduler puts real work behind SGI 0.
+            let started = online.saturating_sub(1);
+            let mut acked = 0u32;
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                // SAFETY: the GIC is enabled and `cpu` is a logical id whose
+                // target-list bit addresses that AP's CPU interface on this
+                // machine (QEMU maps one PE per bit).
+                unsafe {
+                    arch_aarch64::gic::send_sgi(0, cpu);
+                }
+                if wait_ipi_alive(cpu) {
+                    acked += 1;
+                } else {
+                    serial_write("SMP: cpu ");
+                    serial_write_u64_dec(cpu as u64);
+                    serial_write(" did not acknowledge the schedule IPI\n");
+                }
+            }
+            serial_write("SMP: ipi ");
+            serial_write_u64_dec(acked as u64);
+            serial_write("/");
+            serial_write_u64_dec(started as u64);
+            serial_write(" CPUs acked\n");
         }
 
         // Enable the PL011 RX interrupt so piped bursts drain into the
@@ -1225,6 +1301,13 @@ unsafe fn enable_gic() {
     // Enable SPI 33 (UART) in GICD_ISENABLER1.
     unsafe {
         core::ptr::write_volatile(gicd_base.add(0x104 / 4), 1 << 1); // SPI 33 = bit 1 of word 1
+    }
+
+    // Enable SGI 0 (schedule IPI) in the distributor. One write covers every
+    // PE; each AP enables its own banked CPU interface in `ap_main`.
+    // SAFETY: the distributor is enabled above and the physmap maps it.
+    unsafe {
+        arch_aarch64::gic::enable_sgi(0);
     }
 }
 

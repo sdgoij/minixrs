@@ -57,7 +57,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-016 | M3 | riscv SBI HSM/IPI, AP entry, per-hart init | `crates/arch-riscv64/src/sbi.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-015 | done |
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | queued |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
-| SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/kernel-boot/src/aarch64.rs`, `crates/arch-aarch64/src/exception.rs` | SMP-018 | queued |
+| SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
 | SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
@@ -376,3 +376,34 @@ relies on `ap_main` never returning rather than marking the asm itself noreturn.
 execute `sysretq` without a `swapgs`; they are dead today but would fault on the
 first syscall under the new convention. SMP-014a adds the `swapgs` so the
 primitives stay consistent.
+
+## SMP-019 design note
+
+aarch64 gives each CPU its logical id through `TPIDR_EL1`, not a GS base. The
+boot CPU points it at `PERCPU[0]` in `init_cpulocals` and stamps `cpu_id = 0`;
+an AP does the same with its own index in `ap_main`. `current_cpu_index` reads
+`TPIDR_EL1`, returns 0 when it is still 0 (early boot), and otherwise returns the
+`cpu_id` in the block, so every existing accessor and `kernel::smp::smp_ipi_alive`
+resolve to the calling CPU without an arch `cfg` at the call site.
+
+The GICv2 surface is two MMIO windows reached through the physmap:
+`0x0800_0000` (distributor) and `0x0801_0000` (CPU interface). The distributor
+and the SGI enable are shared, so the BSP sets them once in `enable_gic`; the
+CPU interface is banked, so each AP enables its own before unmasking IRQ. An
+SGI is sent with `GICD_SGIR` and a one-CPU target list whose bit is the logical
+id, which QEMU `virt` maps to the target PE's MPIDR affinity; if a future
+machine maps them differently the gate fails on the ack count rather than the
+counter being faked.
+
+The IRQ entry changed from a blind timer ack to a GIC ack: `GICC_IAR` names the
+INTID, the handler dispatches SGI 0 (schedule IPI), PPI 30 (timer) and SPI 33
+(UART, drained by the poll on every IRQ), then writes `GICC_EOIR` for any real
+INTID except the 1023 spurious marker. The scheduler tick now runs only on the
+timer PPI: an SGI is a wakeup, not a clock edge, and the APs start no timer.
+
+The AP masks nothing after this point: it publishes readiness, unmasks IRQ and
+parks in `wfe`, so SGI 0 is its only wakeup. The BSP sends one IPI to each
+online AP after the online line and prints `SMP: ipi {acked}/{started} CPUs
+acked`, with the same bounded poll the x86 path uses. The `smp-ipi` gate now
+runs on `x86` and `aarch64`, and `ARCH_GATES` gained `("smp-ipi", "aarch64")`
+after the `smp` entry.
