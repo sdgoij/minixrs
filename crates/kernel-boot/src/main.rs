@@ -700,7 +700,11 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 next_proc as *mut core::ffi::c_void,
             );
             // The boot layout is fixed until now; from here user processes may be
-            // balanced across CPUs.
+            // balanced across CPUs. The boot and kernel suites assert a
+            // deterministic single-CPU userspace (and their marker is written
+            // from the BSP while an AP could be printing), so placement stays off
+            // in those builds; the `smp-exec` gate covers it in the real image.
+            #[cfg(not(any(feature = "boot-test", feature = "integration-tests")))]
             kernel::sched::enable_placement();
             arch_x86_64::asm::restore(next_proc as *const u8);
         }
@@ -986,6 +990,36 @@ pub unsafe extern "C" fn save_timer_context(frame: *const u64) -> *mut core::ffi
 pub unsafe extern "C" fn isr_deliver_msg(next: *mut kernel::proc::Proc) {
     unsafe {
         deliver_msg(next);
+    }
+}
+
+/// Pick a process for a handler that has just blocked the running one, idling
+/// (with the BKL released) until one is available.
+///
+/// The page-fault and #GP entries call this with the BKL held and `restore` the
+/// result, which releases it. Unlike `pick_proc_raw`, this never returns null:
+/// a null return used to send the entry into a `cli; hlt` spin that held the
+/// BKL forever, so on an AP whose only process had just blocked the whole
+/// machine deadlocked. It also steals from another CPU when this one is out of
+/// work, so a process the faulting CPU cannot run moves here instead.
+///
+/// # Safety
+///
+/// Must be called with the BKL held, from a context that can idle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pick_or_idle_raw() -> *mut kernel::proc::Proc {
+    loop {
+        if let Some(next) = unsafe { kernel::sched::pick_next_or_steal() } {
+            return next;
+        }
+        let me = unsafe { kernel::smp::cpu_id() };
+        unsafe { kernel::hal::sched_set_cpu_idle(me, true) };
+        // SAFETY: a documented idle point; drop the lock so another CPU can
+        // enter, sleep until an interrupt, then reacquire before retrying.
+        unsafe { arch_x86_64::hal::bkl_release_all() };
+        core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        unsafe { arch_x86_64::hal::bkl_enter() };
+        unsafe { kernel::hal::sched_set_cpu_idle(me, false) };
     }
 }
 

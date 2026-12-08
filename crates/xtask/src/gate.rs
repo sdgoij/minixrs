@@ -1235,6 +1235,15 @@ fn table() -> Vec<Gate> {
             },
             "smp-ipi: an AP acknowledged a schedule IPI ({arch})",
         ),
+        g_cpus(
+            2,
+            "smp-exec",
+            ALL,
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            smoke("tools/smoke/smp-exec.tsv"),
+            "smp-exec: two CPU-bound children advanced a shared counter under -smp 2 ({arch})",
+        ),
     ];
 
     gates.into_iter().map(with_prepare).collect()
@@ -1318,6 +1327,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("boot", "x86"),
     ("smp", "x86"),
     ("smp-ipi", "x86"),
+    ("smp-exec", "x86"),
     ("fork", "x86"),
     ("waitid", "x86"),
     ("cabi", "x86"),
@@ -1342,6 +1352,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("boot", "riscv64"),
     ("smp", "riscv64"),
     ("smp-ipi", "riscv64"),
+    ("smp-exec", "riscv64"),
     ("fork", "riscv64"),
     ("waitid", "riscv64"),
     ("writeback", "riscv64"),
@@ -1358,6 +1369,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("boot", "aarch64"),
     ("smp", "aarch64"),
     ("smp-ipi", "aarch64"),
+    ("smp-exec", "aarch64"),
     ("fork", "aarch64"),
     ("waitid", "aarch64"),
     ("writeback", "aarch64"),
@@ -1445,7 +1457,7 @@ fn dry_run_gate(root: &Path, gate: Gate, arch: &'static Arch) -> io::Result<bool
     }
     match gate.action {
         Action::Smoke(spec) => {
-            let command = standard_command(root, arch, layout, false);
+            let command = standard_command_cpus(root, arch, layout, false, gate.cpus);
             println!("{}", shell_line(&command));
             println!("# scenario {}", spec.scenario);
         }
@@ -1505,7 +1517,7 @@ fn run_smoke(
     let layout = gate.layout_for(arch);
     prepare_image(root, arch, layout.image)?;
     let log = log_path(root, gate.name, arch, suffix);
-    let mut command = standard_command(root, arch, layout, false);
+    let mut command = standard_command_cpus(root, arch, layout, false, gate.cpus);
     if let Some(trace) = layout.trace {
         let _ = fs::remove_file(root.join(trace));
     }
@@ -1769,11 +1781,23 @@ fn log_path(root: &Path, name: &str, arch: &Arch, suffix: &str) -> PathBuf {
 
 /// The standard gate command: one canonical order per arch.
 fn standard_command(root: &Path, arch: &Arch, layout: Layout, qmp: bool) -> Command {
+    standard_command_cpus(root, arch, layout, qmp, 1)
+}
+
+/// Like [`standard_command`], but exposing `cpus` so a smoke gate that asserts
+/// cross-CPU behaviour can boot the guest with `-smp`.
+fn standard_command_cpus(
+    root: &Path,
+    arch: &Arch,
+    layout: Layout,
+    qmp: bool,
+    cpus: u32,
+) -> Command {
     let image = image_path(root, arch, layout.image);
     match arch.name {
-        "x86" => x86_command(root, arch, layout, &image, qmp),
-        "riscv64" => riscv_command(root, arch, layout, &image, qmp),
-        _ => aarch_command(root, arch, layout, &image, qmp),
+        "x86" => x86_command(root, arch, layout, &image, qmp, cpus),
+        "riscv64" => riscv_command(root, arch, layout, &image, qmp, cpus),
+        _ => aarch_command(root, arch, layout, &image, qmp, cpus),
     }
 }
 
@@ -1813,6 +1837,7 @@ fn x86_command(
     layout: Layout,
     image: &Path,
     qmp: bool,
+    cpus: u32,
 ) -> Command {
     let mut command = Command::new("qemu-system-x86_64");
     match layout.display {
@@ -1830,6 +1855,9 @@ fn x86_command(
         command.args(["-display", "none"]);
     }
     command.args(["-m", layout.memory, "-no-reboot", "-vga", "none"]);
+    if cpus > 1 {
+        command.arg("-smp").arg(cpus.to_string());
+    }
     if layout.gpu_only {
         command.args(["-device", "virtio-gpu-pci"]);
     } else {
@@ -1868,9 +1896,13 @@ fn riscv_command(
     layout: Layout,
     image: &Path,
     qmp: bool,
+    cpus: u32,
 ) -> Command {
     let mut command = Command::new("qemu-system-riscv64");
     command.args(["-machine", "virt", "-m", layout.memory, "-nographic"]);
+    if cpus > 1 {
+        command.arg("-smp").arg(cpus.to_string());
+    }
     if layout.monitor_none {
         command.args(["-monitor", "none"]);
     }
@@ -1904,6 +1936,7 @@ fn aarch_command(
     layout: Layout,
     image: &Path,
     qmp: bool,
+    cpus: u32,
 ) -> Command {
     let mut command = Command::new("qemu-system-aarch64");
     command.args([
@@ -1916,6 +1949,9 @@ fn aarch_command(
         "-nographic",
         "-no-reboot",
     ]);
+    if cpus > 1 {
+        command.arg("-smp").arg(cpus.to_string());
+    }
     if layout.monitor_none {
         command.args(["-monitor", "none"]);
     }

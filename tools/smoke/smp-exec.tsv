@@ -1,0 +1,17 @@
+# The SMP execution scenario, driven by `cargo xtask gate smp-exec --arch <arch>`.
+#
+# `/bin/smptest` maps one page MAP_SHARED, forks two children, and each child
+# increments a shared atomic counter PER_CHILD times before setting its done
+# flag. The parent waits for both and checks the counter is exactly 2*PER_CHILD.
+#
+# Why a shared counter and not a timing assertion: each child adds a fixed
+# number, so the total is deterministic and a lost update (two CPUs writing a
+# non-atomic counter) shows up as a short total rather than as a timing flake.
+# Why it drives SMP: the gate boots with `-smp 2`, and a CPU-bound child that is
+# still running when the other is placed is exactly the work the idle AP pulls;
+# a child the AP cannot resume leaves the parent's waitpid unanswered, which the
+# harness reports as this step not answering.
+#
+# The expectation is a whole line and is not a prefix of the command: the
+# command is `/bin/smptest`, every line starts `smptest: `.
+/bin/smptest	smptest: both children advanced counter=10000000

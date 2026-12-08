@@ -228,6 +228,10 @@ pub const BOOT_BINS: &[(&str, &str)] = &[
     // `KNOWN_ISSUES.md`'s per-arch fork entries point at. `just test-fork <arch>` drives it,
     // once per arch, because each arch's `vm_paging_fork` builds the COW mapping itself.
     ("/bin/forktest", "forktest"),
+    // `/bin/smptest` forks two CPU-bound children that increment one counter in a MAP_SHARED page
+    // and checks it reached exactly twice the per-child count. `just smp-exec` boots it with
+    // `-smp 2`, so the scheduler can place one child on an AP and the AP's user-entry path runs.
+    ("/bin/smptest", "smptest"),
     // `/bin/winprobe` measures whether a user VA no region covers is reachable - the property
     // `KNOWN_ISSUES.md` item 16 records as unaudited, because aarch64's fresh exec root fills
     // the window with EL0-RW blocks aliasing the kernel's allocator. `just test-winprobe

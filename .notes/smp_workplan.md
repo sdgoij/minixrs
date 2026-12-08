@@ -71,7 +71,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-027 | M5 | Per-CPU idle flags and the AP schedule loop (x86 done; aarch64/riscv queued) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | in progress |
 | SMP-028a | M5 | Real `smp_schedule` send path and per-arch `arch_send_smp_schedule_ipi` | `crates/kernel/src/smp.rs`, arch HALs, boot SMP sections | SMP-026b | done |
 | SMP-028b | M5 | Placement policy and cross-CPU wakeups (x86 pull-steal done; aarch64/riscv queued) | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | in progress |
-| SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/`, boot tests | SMP-028 | queued |
+| SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/smp-exec.tsv`, `crates/userland/src/bin/smptest.rs`, `crates/boot-image/src/manifest.rs` | SMP-028 | done |
 
 ## Wave 1 acceptance
 
@@ -427,6 +427,37 @@ the process moves; x86 `smp`, `smp-ipi`, `qemu`, `boot` and `image` pass with
 placement live; workspace tests, workspace clippy and `just check` are green.
 A dedicated two-process shared-counter gate (SMP-029) is still to write, and the
 AP loops on aarch64 and riscv64 still need the same treatment.
+
+SMP-029 added `smp-exec`: a `-smp 2` smoke gate that runs `/bin/smptest`, which
+forks two CPU-bound children over one `MAP_SHARED` atomic counter and checks the
+total is exactly twice the per-child count. On x86 the trace showed the AP steal
+a runtime process, take a demand-paging fault, resolve it through VM, and take a
+syscall: the AP user-entry path works.
+
+The gate immediately found a real deadlock: the page-fault and #GP entries, when
+`pick_proc` returned null, fell into a `cli; hlt` spin that **held the BKL**. On
+an AP whose only process had just blocked on its first fault, that wedged the
+machine. `pick_or_idle_raw` replaces that tail: it idles with the BKL released
+and steals on wake, so the faulting CPU waits for VM instead of holding the lock
+forever. The boot and kernel suites keep placement off (they assert a
+deterministic single-CPU userspace and their marker is written from the BSP),
+so the `smp-exec` gate is where placement runs.
+
+Validation: `smp-exec` passes on x86, aarch64 and riscv64; x86 `smp`, `smp-ipi`,
+`qemu`, `boot` and `image` pass; workspace tests, workspace clippy and
+`just check` green. On aarch64 and riscv64 both children still run on the BSP,
+because their AP loops idle and placement is not enabled there; porting that is
+the remaining SMP-027/028b work.
+
+Attempted that port and reverted it. The aarch64 AP reached its scheduler loop
+and idled; on each migratable enqueue the BSP woke it (a trace showed `e` then
+`w`), but `steal_proc` never found the process and the BSP stalled right after
+`init: starting shell`. The likely cause is a lost wakeup or a BKL/console
+interaction on the AP's first user entry, not the queue logic, which the host
+test covers. The riscv port (same shape, plus releasing the BKL around its
+all-blocked `wfi`) was not separately validated. Both were reverted so the tree
+stays green; the port needs focused debugging with the `smp-exec` gate on those
+arches as the acceptance test.
 
 ## SMP-014 design note
 

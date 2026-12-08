@@ -671,9 +671,11 @@ pub unsafe extern "C" fn exception_page_fault_entry() {
         // Stack cleanup: 15 regs (120) + error code (8) + frame (40) + align (8)
         // = 176. After add, RSP = the pre-push stack pointer.
         "add    rsp, 176",
-        "call   pick_proc_raw",
-        "test   rax, rax",
-        "jz     2f",
+        // `pick_or_idle_raw` never returns null: it idles with the BKL released
+        // until work exists, then returns a process this CPU can run (possibly
+        // stolen from another CPU). This replaces a `jz` into `cli; hlt`, which
+        // held the BKL forever on an AP whose only process had just blocked.
+        "call   pick_or_idle_raw",
         // Update the CPU-local current-process pointer before restoring the
         // next process; otherwise the next process's syscalls are attributed
         // to the faulting process (see set_cpulocal_proc_asm).
@@ -682,9 +684,6 @@ pub unsafe extern "C" fn exception_page_fault_entry() {
         "mov    rdi, rax",
         "call   restore",
         // restore never returns.
-        "2:",
-        "cli",
-        "hlt",
         // Fatal (return != 0): halt.
         "1:",
         "cli",
@@ -833,17 +832,13 @@ pub unsafe extern "C" fn exception_gpf_entry() {
         "test   rax, rax",
         "jnz    1f",
         // Handled: the faulting process is no longer runnable, so pick the next
-        // one and restore it. Same tail as the page-fault entry.
-        "call   pick_proc_raw",
-        "test   rax, rax",
-        "jz     2f",
+        // one and restore it. `pick_or_idle_raw` idles with the BKL released
+        // instead of halting while holding it.
+        "call   pick_or_idle_raw",
         "mov    rdi, rax",
         "call   set_cpulocal_proc_asm",
         "mov    rdi, rax",
         "call   restore",
-        "2:",
-        "cli",
-        "hlt",
         // Fatal (a kernel-mode fault, or no process to switch to): spin with
         // interrupts enabled, so a #GP does not freeze the CPU outright.
         "1:",

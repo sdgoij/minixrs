@@ -180,6 +180,13 @@ name = "forktest"
 path = "src/bin/forktest.rs"
 test = false
 
+# smptest runs two CPU-bound children over a shared atomic counter; the smp-exec
+# gate boots it with `-smp 2` so the scheduler can place one child on an AP.
+[[bin]]
+name = "smptest"
+path = "src/bin/smptest.rs"
+test = false
+
 # winprobe is the user-window alias probe (KNOWN_ISSUES.md item 16): it measures whether a VA
 # the process was never given is reachable, which is a property of the fresh exec root.
 [[bin]]
