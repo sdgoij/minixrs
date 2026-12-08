@@ -59,9 +59,7 @@ pub unsafe extern "C" fn ap_entry() -> ! {
 /// Loads this CPU's GDT/TSS/IST stacks and GS base, points its syscall MSRs at
 /// the shared entry, brings up its local APIC for IPIs with the timer masked
 /// (APs do not drive the clock in this milestone), then publishes readiness to
-/// the generic core and the BSP mailbox. It finishes with interrupts enabled in
-/// an `hlt` idle loop so a schedule IPI can be delivered; M5 replaces the loop
-/// with the scheduler.
+/// the generic core and the BSP mailbox and enters the scheduler loop.
 #[cfg(all(target_os = "minix", target_arch = "x86_64"))]
 extern "C" fn ap_main(cpu: u64) -> ! {
     // SAFETY: the trampoline has entered long mode with a valid stack and the
@@ -85,19 +83,37 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     // BSP is polling.
     unsafe { arch_x86_64::ap_trampoline::write_ready(cpu as u32) };
 
-    // Enable interrupts and idle in `hlt`. The schedule IPI (vector 0xF1) and
-    // the spurious vector are the only interrupts this CPU can take: its LAPIC
-    // timer is masked (`stop_lapic_timer`) and device IRQs are routed to the
-    // BSP. The schedule-IPI handler records the IPI in `kernel::smp` and EOIs
-    // the LAPIC, then returns here. The next increment runs the scheduler in
-    // place of this idle loop.
-    // SAFETY: ring 0 with this CPU's per-CPU state installed; `sti` and `hlt`
-    // are privileged but this is kernel context.
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
-    loop {
-        // SAFETY: `hlt` waits for the next interrupt; the schedule-IPI handler
-        // returns to the instruction after it after it EOIs the LAPIC.
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    // Run the scheduler loop. Anything placed on this CPU's queue (by the
+    // placement policy or a cross-CPU wakeup) is restored here; with no work the
+    // queue is empty and the CPU halts with its idle flag set so another CPU can
+    // see it has nothing to do. Interrupts are on while halted so a schedule IPI
+    // (vector 0xF1) wakes this CPU; device IRQs stay routed to the BSP and this
+    // CPU's LAPIC timer is masked.
+    //
+    // The BKL is held while picking and released around the halt. `restore`
+    // releases the whole depth itself and never returns, so the loop does not run
+    // after entering a process; that process's own syscall and timer exits pick
+    // the next one.
+    unsafe {
+        arch_x86_64::hal::bkl_enter();
+        loop {
+            let me = kernel::smp::cpu_id();
+            match kernel::sched::pick_next_or_steal() {
+                Some(next) => {
+                    arch_x86_64::cpulocals::set_cpulocal_proc_ptr(
+                        next as *mut core::ffi::c_void,
+                    );
+                    arch_x86_64::asm::restore(next as *const u8);
+                }
+                None => {
+                    arch_x86_64::hal::sched_set_cpu_idle(me, true);
+                    arch_x86_64::hal::bkl_release_all();
+                    core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+                    arch_x86_64::hal::bkl_enter();
+                    arch_x86_64::hal::sched_set_cpu_idle(me, false);
+                }
+            }
+        }
     }
 }
 

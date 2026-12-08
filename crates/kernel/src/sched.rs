@@ -108,6 +108,90 @@ pub unsafe fn enqueue(rp: *mut Proc) {
                 }
             }
         }
+
+        // A newly runnable user process that landed on a busy CPU is work an
+        // idle CPU can take. Wake one so it can steal; services stay on the BSP.
+        if is_migratable(rp) {
+            wake_idle_cpus();
+        }
+    }
+}
+
+/// Report whether `rp` may be placed on a CPU other than the BSP.
+///
+/// Only a runtime-created user process is migratable. Boot-image processes
+/// (including init and the system servers) and anything with `SYS_PROC` stay on
+/// the BSP: their startup ordering and device IRQ routing assume it.
+///
+/// # Safety
+///
+/// `rp` must point into the process table.
+unsafe fn is_migratable(rp: *const Proc) -> bool {
+    unsafe {
+        if rp.is_null() || crate::table::is_kernel_proc(rp) {
+            return false;
+        }
+        if (*rp).p_priv.is_null() {
+            return false;
+        }
+        if (*(*rp).p_priv)
+            .s_flags
+            .contains(crate::r#priv::PrivFlags::SYS_PROC)
+        {
+            return false;
+        }
+        !is_boot_proc(rp)
+    }
+}
+
+/// Report whether `rp` is one of the processes in the boot image.
+///
+/// # Safety
+///
+/// `rp` must point into the process table.
+unsafe fn is_boot_proc(rp: *const Proc) -> bool {
+    unsafe {
+        let nr = (*rp).p_nr;
+        crate::table::BOOT_IMAGE.iter().any(|b| b.proc_nr == nr)
+    }
+}
+
+/// Whether placement may move work between CPUs.
+///
+/// Off until the BSP enters user mode: during boot the process layout is
+/// deliberately deterministic and moving a boot process would race the boot
+/// test. The boot jump enables it once the first process is about to run.
+static PLACEMENT_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Enable cross-CPU placement. Called once the BSP is about to enter user mode.
+pub fn enable_placement() {
+    PLACEMENT_ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Ring every ready CPU that is currently idle with a schedule IPI.
+///
+/// Called with the BKL held right after a user process becomes runnable. The
+/// idle CPU wakes, finds its own queue empty, and pulls the new work with
+/// [`steal_proc`]. Fire and forget: the sender does not wait.
+///
+/// # Safety
+///
+/// Must be called with the BKL held.
+unsafe fn wake_idle_cpus() {
+    if !PLACEMENT_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let ncpus = crate::hal::max_cpus().min(crate::smp::CONFIG_MAX_CPUS);
+    if ncpus <= 1 {
+        return;
+    }
+    let me = crate::hal::current_cpu_id();
+    for cpu in 0..ncpus as u32 {
+        if cpu != me && crate::smp::cpu_is_ready(cpu) && crate::hal::sched_cpu_is_idle(cpu) {
+            // SAFETY: `cpu` is ready, and the caller holds the BKL.
+            unsafe { crate::smp::smp_schedule(cpu) };
+        }
     }
 }
 
@@ -336,6 +420,102 @@ pub unsafe fn pick_proc() -> Option<*mut Proc> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pick_proc_raw() -> *mut Proc {
     unsafe { pick_proc().unwrap_or_default() }
+}
+
+/// Append `rp` to its CPU's queue tail without the `enqueue` preemption check.
+///
+/// Used by [`steal_proc`]: the thief is idle, so there is no running process to
+/// consider preempting, and marking a blocked process `PREEMPTED` would leave a
+/// stray flag behind.
+///
+/// # Safety
+///
+/// `rp` must be runnable and not already linked in any run queue.
+unsafe fn enqueue_tail_only(rp: *mut Proc) {
+    unsafe {
+        let q = (*rp).p_priority as usize;
+        assert!(q < NR_SCHED_QUEUES);
+        let head = run_q_head_array_for((*rp).p_cpu);
+        let tail = run_q_tail_array_for((*rp).p_cpu);
+        if (*head)[q].is_null() {
+            (*head)[q] = rp;
+            (*tail)[q] = rp;
+        } else {
+            (*(*tail)[q]).p_nextready = rp;
+            (*tail)[q] = rp;
+        }
+        (*rp).p_nextready = core::ptr::null_mut();
+    }
+}
+
+/// Move one runnable user process from another CPU's queue onto this CPU's.
+///
+/// Called by a CPU that has nothing to run, with the BKL held. The victim's
+/// current process is skipped (it is the process that CPU is running), and only
+/// fully runnable user processes are taken; services and blocked processes stay
+/// where they are. Returns the stolen process, or `None` when no CPU has spare
+/// user work.
+///
+/// # Safety
+///
+/// Must be called with the BKL held, on the CPU that will run the result.
+pub unsafe fn steal_proc() -> Option<*mut Proc> {
+    unsafe {
+        if !PLACEMENT_ENABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        let me = crate::hal::current_cpu_id();
+        let ncpus = crate::hal::max_cpus().min(crate::smp::CONFIG_MAX_CPUS) as u32;
+        for victim in 0..ncpus {
+            if victim == me || !crate::smp::cpu_is_ready(victim) {
+                continue;
+            }
+            let running = crate::hal::sched_current_proc_cpu(victim) as *mut Proc;
+            let head = run_q_head_array_for(victim);
+            for q in 0..NR_SCHED_QUEUES {
+                let mut rp = (*head)[q];
+                while !rp.is_null() {
+                    let next = (*rp).p_nextready;
+                    if rp != running && (*rp).is_runnable() && is_migratable(rp) {
+                        // Unlink from the victim while `p_cpu` still names it,
+                        // then requeue on this CPU and hand it to the caller.
+                        remove_from_queue(rp);
+                        (*rp).p_cpu = me;
+                        enqueue_tail_only(rp);
+                        return Some(rp);
+                    }
+                    rp = next;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Pick a process on this CPU, or pull one from another CPU when this one is
+/// out of work. Called with the BKL held.
+///
+/// # Safety
+///
+/// Must be called with the BKL held on the CPU that will run the result.
+pub unsafe fn pick_next_or_steal() -> Option<*mut Proc> {
+    unsafe {
+        match pick_proc() {
+            Some(rp) => Some(rp),
+            None => steal_proc(),
+        }
+    }
+}
+
+/// FFI-safe wrapper for [`pick_next_or_steal`].
+///
+/// # Safety
+///
+/// Must be called with the BKL held; the run queues are not otherwise safe to
+/// walk or modify.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pick_or_steal_raw() -> *mut Proc {
+    unsafe { pick_next_or_steal().unwrap_or_default() }
 }
 
 // notify_scheduler
@@ -1087,6 +1267,72 @@ mod tests {
             // Leave no state behind for the next test.
             (*rp).p_cpu = 0;
             (*rp).p_nextready = core::ptr::null_mut();
+        }
+    }
+
+    #[test]
+    fn test_steal_proc_moves_user_work_to_idle_cpu() {
+        unsafe {
+            let _lock = SchedTestLock::acquire();
+            proc_init();
+            clear_run_queues();
+
+            let saved_ncpus = crate::smp::NCPUS.load(Ordering::Relaxed);
+            crate::smp::NCPUS.store(2, Ordering::Relaxed);
+            crate::smp::ap_mark_ready(1);
+            enable_placement();
+
+            let a = make_test_proc(25, 5);
+            let b = make_test_proc(26, 5);
+            assert!(!a.is_null() && !b.is_null());
+            let user_priv = crate::r#priv::priv_addr(crate::r#priv::USER_PRIV_ID) as *const _
+                as *mut crate::r#priv::Priv;
+            (*a).p_priv = user_priv;
+            (*b).p_priv = user_priv;
+            (*a).p_cpu = 1;
+            (*b).p_cpu = 1;
+            enqueue(a);
+            enqueue(b);
+
+            let stolen = steal_proc();
+            assert!(stolen.is_some(), "steal_proc must take spare user work");
+            let s = stolen.unwrap();
+            assert_eq!((*s).p_cpu, 0, "the stolen process now belongs to CPU 0");
+
+            // It moved to CPU 0's queue and exactly one process remains on CPU 1.
+            let head0 = run_q_head_array_for(0);
+            let mut found = false;
+            let mut rp = (*head0)[5];
+            while !rp.is_null() {
+                if rp == s {
+                    found = true;
+                }
+                rp = (*rp).p_nextready;
+            }
+            assert!(found, "stolen process must be linked on CPU 0");
+
+            let head1 = run_q_head_array_for(1);
+            let mut remaining = 0;
+            let mut rp = (*head1)[5];
+            while !rp.is_null() {
+                remaining += 1;
+                rp = (*rp).p_nextready;
+            }
+            assert_eq!(remaining, 1, "the other process stays on CPU 1");
+
+            // Leave no state behind for the next test.
+            (*a).p_cpu = 0;
+            (*b).p_cpu = 0;
+            (*a).p_nextready = core::ptr::null_mut();
+            (*b).p_nextready = core::ptr::null_mut();
+            (*a)
+                .p_rts_flags
+                .store(RtsFlags::SLOT_FREE.bits(), Ordering::Relaxed);
+            (*b)
+                .p_rts_flags
+                .store(RtsFlags::SLOT_FREE.bits(), Ordering::Relaxed);
+            clear_run_queues();
+            crate::smp::NCPUS.store(saved_ncpus, Ordering::Relaxed);
         }
     }
 }

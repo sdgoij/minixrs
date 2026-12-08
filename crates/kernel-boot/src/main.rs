@@ -691,7 +691,17 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
         // The timer IRQ is masked at the START of restore() and unmasked
         // right before iretq, ensuring the entire swapgs → iretq sequence
         // is covered. The timer can only fire in user mode after iretq.
+        //
+        // Publish the BSP's current process first: stealing skips a CPU's
+        // current process, so a stale pointer here would let an AP take the
+        // process this CPU is about to run.
         unsafe {
+            arch_x86_64::cpulocals::set_cpulocal_proc_ptr(
+                next_proc as *mut core::ffi::c_void,
+            );
+            // The boot layout is fixed until now; from here user processes may be
+            // balanced across CPUs.
+            kernel::sched::enable_placement();
             arch_x86_64::asm::restore(next_proc as *const u8);
         }
     }
@@ -1098,9 +1108,11 @@ unsafe fn syscall_handler_body(saved: *const u64) {
             return;
         }
 
-        // Current process is blocked or preempted — pick a new one.
+        // Current process is blocked or preempted — pick a new one. If this
+        // CPU has nothing runnable, pull a user process from another CPU before
+        // halting, so work spreads across CPUs instead of stacking on one.
         let next = loop {
-            if let Some(candidate) = kernel::sched::pick_proc() {
+            if let Some(candidate) = kernel::sched::pick_next_or_steal() {
                 if (*candidate).is_preempted() {
                     let old = (*candidate).p_rts_flags.fetch_and(
                         !kernel::proc::RtsFlags::PREEMPTED.bits(),
@@ -1125,13 +1137,15 @@ unsafe fn syscall_handler_body(saved: *const u64) {
                 // No runnable processes — halt CPU until interrupt.
                 // To keep real hardware compatibility, enable interrupts
                 // before hlt and disable after.
-                // SAFETY: idle is a documented safe point; drop the BKL so
-                // another CPU can enter while this one sleeps, then reacquire
-                // on wake.
+                // Publish the idle state so a CPU that gains work can IPI this
+                // one, release the BKL so another CPU can enter while this one
+                // sleeps, and reacquire on wake.
+                let me = kernel::smp::cpu_id();
+                kernel::hal::sched_set_cpu_idle(me, true);
                 unsafe { arch_x86_64::hal::bkl_release_all() };
                 core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
-                // SAFETY: reacquire after the halt; interrupts are off again.
                 unsafe { arch_x86_64::hal::bkl_enter() };
+                kernel::hal::sched_set_cpu_idle(me, false);
                 // Retry after interrupt
                 continue;
             }
