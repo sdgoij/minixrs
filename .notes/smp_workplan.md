@@ -528,6 +528,15 @@ depth-one BKL caller.
   spawn four threads over the kernel VM pool and the global x86 allocator,
   checking with a shared `HashSet` that no page is held by two threads at once
   and that the free-page count returns to its start.
+- 2026-12-08: x86_64 `init_range` fix. `PhysicalMemoryMap::add` takes an end
+  address, but `crates/arch-x86_64/src/alloc.rs` passed its `size` argument
+  straight through, so `init_range(0x400000, 0x3FA00000)` built
+  `[0x400000, 0x3FA00000)` and lost the top 4 MB, while any call with
+  `base > size` collapsed to an empty map. The region is now
+  `[base, base.saturating_add(size))` via a `range_map` helper, matching
+  riscv64 and the documented contract. New host tests
+  `test_init_range_uses_size_as_length` and
+  `test_init_range_base_greater_than_size` cover both cases.
 
 ## SMP-014 design note
 

@@ -388,11 +388,22 @@ pub fn init_allocator(mmap: &PhysicalMemoryMap) {
     }
 }
 
+/// Build the physical memory map for the single range [base, base+size).
+///
+/// `PhysicalMemoryMap::add` takes an end address, so the region is
+/// `[base, base.saturating_add(size))`. Passing `size` straight through would
+/// end the map at `size` instead of `base + size`, and would drop the region
+/// entirely whenever `base > size`.
+fn range_map(base: u64, size: u64) -> PhysicalMemoryMap {
+    let mut mmap = PhysicalMemoryMap::new();
+    mmap.add(base, base.saturating_add(size));
+    mmap
+}
+
 /// Initialize the allocator from a base address and size.
 /// Convenience wrapper that creates a PhysicalMemoryMap internally.
 pub fn init_range(base: u64, size: u64) {
-    let mut mmap = PhysicalMemoryMap::new();
-    mmap.add(base, size);
+    let mmap = range_map(base, size);
     if mmap.total_available() == 0 {
         return;
     }
@@ -807,5 +818,23 @@ mod tests {
             before,
             "free page count did not return to its start"
         );
+    }
+
+    #[test]
+    fn test_init_range_uses_size_as_length() {
+        let mm = range_map(0x400000, 0x3FA00000);
+        assert_eq!(mm.total_available(), 0x3FA00000);
+        assert_eq!(mm.count, 1);
+        assert_eq!(mm.regions[0].start, 0x400000);
+        assert_eq!(mm.regions[0].end, 0x3FE00000);
+    }
+
+    #[test]
+    fn test_init_range_base_greater_than_size() {
+        let mm = range_map(0x10_0000, 0x1000);
+        assert_eq!(mm.total_available(), 0x1000);
+        assert_eq!(mm.count, 1);
+        assert_eq!(mm.regions[0].start, 0x10_0000);
+        assert_eq!(mm.regions[0].end, 0x10_1000);
     }
 }
