@@ -15,6 +15,10 @@ const CYCLES_PER_TICK: u64 = TIMER_FREQ_HZ / TICK_HZ;
 
 /// Initialize the generic timer for periodic interrupts.
 ///
+/// `CNTP_CVAL_EL0` and `CNTP_CTL_EL0` are banked per core, so this runs once on
+/// the BSP and once on each application processor, each programming its own PPI
+/// 30 tick.
+///
 /// # Safety
 ///
 /// Must be called before enabling timer interrupts.

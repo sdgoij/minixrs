@@ -221,12 +221,21 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
     }
 
     // The CPU interface is banked per PE, so this AP enables its own before it
-    // can take an SGI. The distributor's SGI 0 enable is shared; the BSP set it
-    // in `enable_gic`, and repeating it here is a harmless no-op.
+    // can take an SGI. `GICD_ISENABLER0` is banked too: the BSP's `enable_gic`
+    // set SGI 0 and PPI 30 only for the BSP's bank, so this AP must set both
+    // bits again for itself or its SGIs and its timer tick never arrive.
     // SAFETY: the AP has the boot page table live, so the physmap maps the GIC.
     unsafe {
         arch_aarch64::gic::enable_cpu_interface();
         arch_aarch64::gic::enable_sgi(0);
+        arch_aarch64::gic::enable_ppi(30);
+    }
+
+    // Arm this core's generic timer. `CNTP_CVAL_EL0` and `CNTP_CTL_EL0` are
+    // banked per PE, so each AP programs its own PPI 30 tick.
+    // SAFETY: the CPU interface is enabled and IRQs stay masked until idle.
+    unsafe {
+        arch_aarch64::timer::init_timer();
     }
 
     // Publish this CPU before it can take the schedule IPI, so the BSP does not
@@ -238,7 +247,8 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
     // Anything placed on this CPU's queue, or pulled from the BSP's with
     // `steal_proc`, is entered here; `switch_to_user` releases the whole BKL
     // depth and never returns, so this loop runs only until the AP first enters
-    // a process. That process's own syscall and fault exits pick the next one.
+    // a process. That process's own syscall and fault exits pick the next one,
+    // and this CPU's armed timer preempts it at the tick rate.
     unsafe {
         kernel::hal::bkl_enter();
     }
@@ -258,8 +268,8 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
                     kernel::hal::sched_set_cpu_idle(me, true);
                     kernel::hal::bkl_release_all();
                     // Unmask IRQ (leave FIQ/SError masked) only while waiting;
-                    // the schedule SGI (SGI 0) is the only wakeup, since this
-                    // AP's timer is not started.
+                    // the schedule SGI (SGI 0) and this AP's local timer both
+                    // wake `wfe`, so a tick also unblocks an idle AP.
                     core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
                     core::arch::asm!("wfe", options(nomem, nostack));
                     core::arch::asm!("msr daifset, #2", options(nomem, nostack));
@@ -1123,6 +1133,69 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
             serial_write("/");
             serial_write_u64_dec(started as u64);
             serial_write(" CPUs acked\n");
+
+            // Self-check that each ready AP took a local timer tick. Every AP
+            // armed its own CNTP and enabled PPI 30 in its own distributor bank
+            // in `ap_main`, so a tick reaches the same IRQ handler that preempts
+            // a user process on that CPU. The BSP holds no BKL here (this path
+            // never calls `bkl_enter`), so the AP's IRQ handler can take the free
+            // BKL while this poll spins; a CPU whose count never advances is
+            // reported with the value it reached.
+            let mut timer_mask = 0u32;
+            let mut timer_sent = 0u32;
+            let mut timer_before = [0u32; kernel::smp::CONFIG_MAX_CPUS];
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                timer_mask |= 1u32 << cpu;
+                timer_before[cpu as usize] = kernel::smp::smp_timer_ticks(cpu);
+                timer_sent += 1;
+            }
+            if timer_sent != 0 {
+                // Bounded so a CPU whose timer never fires fails the check
+                // instead of hanging the boot. At 100 Hz a tick lands well
+                // inside this budget.
+                const TIMER_SPIN_LIMIT: u32 = 10_000_000;
+                let mut spins = 0u32;
+                loop {
+                    let mut advanced = 0u32;
+                    for cpu in 1..ncpus {
+                        if timer_mask & (1u32 << cpu) == 0 {
+                            continue;
+                        }
+                        if kernel::smp::smp_timer_ticks(cpu) != timer_before[cpu as usize] {
+                            advanced += 1;
+                        }
+                    }
+                    if advanced == timer_sent || spins >= TIMER_SPIN_LIMIT {
+                        break;
+                    }
+                    spins += 1;
+                    core::hint::spin_loop();
+                }
+                let mut ticked = 0u32;
+                for cpu in 1..ncpus {
+                    if timer_mask & (1u32 << cpu) == 0 {
+                        continue;
+                    }
+                    let now = kernel::smp::smp_timer_ticks(cpu);
+                    if now != timer_before[cpu as usize] {
+                        ticked += 1;
+                    } else {
+                        serial_write("SMP: cpu ");
+                        serial_write_u64_dec(cpu as u64);
+                        serial_write(" took no timer tick (");
+                        serial_write_u64_dec(now as u64);
+                        serial_write(")\n");
+                    }
+                }
+                serial_write("SMP: AP timer ");
+                serial_write_u64_dec(ticked as u64);
+                serial_write("/");
+                serial_write_u64_dec(timer_sent as u64);
+                serial_write("\n");
+            }
         }
 
         // Enable the PL011 RX interrupt so piped bursts drain into the

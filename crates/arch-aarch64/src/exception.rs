@@ -625,8 +625,9 @@ unsafe fn el1_irq_handler_body(frame: *mut u8) {
     }
 
     // Run the scheduler tick only on the timer PPI. An SGI is a cross-CPU
-    // wakeup, not a clock edge, and the APs have no timer started, so treating
-    // one as a tick would double-count time and run `pick_proc` off the BSP.
+    // wakeup, not a clock edge, so treating one as a tick would double-count
+    // time and run `pick_proc` off the BSP. The APs now arm their own timer
+    // (SMP-031), so their ticks arrive as this PPI too, never as an SGI.
     if intid == INTID_PPI_TIMER {
         if let Some(cb) = unsafe { TIMER_CB } {
             let frame_slice = unsafe { core::slice::from_raw_parts_mut(frame, 288) };

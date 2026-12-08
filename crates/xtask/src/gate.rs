@@ -1250,7 +1250,7 @@ fn table() -> Vec<Gate> {
         g_cpus(
             2,
             "smp-timer",
-            &["riscv64"],
+            &["riscv64", "aarch64"],
             Seconds::Fixed(120),
             EMBEDDED_256,
             Action::Suite {
@@ -1407,6 +1407,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("boot", "aarch64"),
     ("smp", "aarch64"),
     ("smp-ipi", "aarch64"),
+    ("smp-timer", "aarch64"),
     ("smp-exec", "aarch64"),
     ("fork", "aarch64"),
     ("waitid", "aarch64"),

@@ -64,7 +64,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-030 | M5 | riscv64 AP local timer: each AP arms its own per-hart `stimecmp`; a per-CPU tick counter and a boot self-check prove the tick | `crates/arch-riscv64/src/clint.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/clock.rs`, `crates/xtask/src/gate.rs` | SMP-021 | done |
-| SMP-031 | M5 | aarch64 AP local timer: the AP arms CNTP and enables the timer PPI | aarch64 arch and boot files | SMP-030 | queued |
+| SMP-031 | M5 | aarch64 AP local timer: each AP arms its own CNTP and enables PPI 30 in its own distributor bank; the tick reaches the same IRQ handler | `crates/arch-aarch64/src/timer.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-030 | done |
 | SMP-032 | M5 | x86_64 AP timer: calibrate the LAPIC against the PIT, start it on every CPU, mask the PIT once live | x86_64 arch and boot files | SMP-030 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | done |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
@@ -568,6 +568,18 @@ depth-one BKL caller.
   is deferred: the timer is kept armed so the boot check can observe a tick, at
   the cost of idle APs waking at the tick rate. aarch64 and x86_64 AP timers
   are SMP-031 and SMP-032.
+- 2026-12-08: SMP-031 done. Each aarch64 AP now arms its own per-core CNTP with
+  `arch_aarch64::timer::init_timer()` in `ap_main`, so a CPU-bound user process
+  placed on an AP is preempted at the tick rate instead of running to
+  completion. PPI 30's distributor enable is banked per PE, so each AP sets it
+  in its own `GICD_ISENABLER0` bank (the BSP's `enable_gic` covers only the
+  BSP); with the CPU interface and the PPI both enabled, the tick reaches the
+  same `el1_irq_handler_c` that takes the BKL and preempts. The boot
+  self-check polls every ready AP's `smp_timer_ticks` at BKL depth zero (the BSP
+  never takes the BKL on this path) and prints `SMP: AP timer 1/1`; the
+  `smp-timer` gate now covers aarch64 as well as riscv64. The idle-stop
+  optimization is still deferred: the timer stays armed so the boot check can
+  observe a tick. x86_64's LAPIC timer is SMP-032.
 
 ## SMP-014 design note
 

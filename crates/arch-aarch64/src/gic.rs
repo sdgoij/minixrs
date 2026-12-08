@@ -48,8 +48,9 @@ fn gicc(offset: u64) -> *mut u32 {
 
 /// Enable software interrupt `intid` (0..15) in the distributor.
 ///
-/// The set-enable register is shared by every PE; setting a bit another PE has
-/// already set is a no-op, so the BSP does it once and an AP may repeat it.
+/// `GICD_ISENABLER0` is banked per PE, so the BSP's write covers only the BSP;
+/// an AP sets the bit again for itself. Writing a bit a PE already has set is a
+/// no-op.
 ///
 /// # Safety
 ///
@@ -58,6 +59,25 @@ fn gicc(offset: u64) -> *mut u32 {
 pub unsafe fn enable_sgi(intid: u32) {
     // SAFETY: `intid` is an SGI in the 0..15 bank, and GICD_ISENABLER0 covers
     // exactly those lines; the physmap maps the distributor.
+    unsafe {
+        core::ptr::write_volatile(gicd(GICD_ISENABLER0), 1 << intid);
+    }
+}
+
+/// Enable PPI `intid` (16..31) in the distributor.
+///
+/// PPIs share `GICD_ISENABLER0` with the SGIs, and that register is banked per
+/// PE: the BSP's write in `enable_gic` enables the timer PPI (30) for the BSP
+/// only, so each AP must set the bit for its own bank or the tick is never
+/// delivered to it. Writing a bit a PE already has set is a no-op.
+///
+/// # Safety
+///
+/// The MMU must be on and the physmap must map the distributor, which holds for
+/// every CPU that has finished its per-CPU bring-up.
+pub unsafe fn enable_ppi(intid: u32) {
+    // SAFETY: `intid` is a PPI in the 16..31 range that GICD_ISENABLER0 covers;
+    // the physmap maps the distributor.
     unsafe {
         core::ptr::write_volatile(gicd(GICD_ISENABLER0), 1 << intid);
     }
