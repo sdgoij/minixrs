@@ -6,6 +6,8 @@
 use core::cell::UnsafeCell;
 use core::cmp::min;
 
+use arch_common::spinlock::Spinlock;
+
 /// A contiguous range of physical memory.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryRange {
@@ -101,6 +103,11 @@ static ALLOC_BITMAP: AllocBitmapCell = AllocBitmapCell::new();
 
 static ALLOC: AllocCell = AllocCell::new();
 
+/// Serializes the bitmap. Leaf lock: the locked bodies only touch the bitmap and
+/// the state accessors, and never call another public alloc action. `alloc_phys_page`
+/// shares `alloc_phys_contig`'s body through an unlocked helper so it cannot re-enter.
+static ALLOC_LOCK: Spinlock = Spinlock::new();
+
 fn read_field<T>(ptr: *const T) -> T {
     unsafe { core::ptr::read_volatile(ptr) }
 }
@@ -184,11 +191,30 @@ pub fn base() -> u64 {
 
 /// Allocate a single physical page.
 pub fn alloc_phys_page() -> Option<u64> {
-    alloc_phys_contig(1)
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
+    let result = alloc_phys_contig_locked(1);
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
+    result
 }
 
 /// Allocate `count` contiguous physical pages.
 pub fn alloc_phys_contig(count: usize) -> Option<u64> {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
+    let result = alloc_phys_contig_locked(count);
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
+    result
+}
+
+/// Body of `alloc_phys_contig`, run with `ALLOC_LOCK` held.
+fn alloc_phys_contig_locked(count: usize) -> Option<u64> {
     let total = total_pages();
     let base_addr = base();
 
@@ -283,6 +309,9 @@ pub fn is_alias_frame(frame: u64, va: u64) -> bool {
 ///
 /// `addr` must have been previously allocated via `alloc_phys_contig`.
 pub unsafe fn free_phys_contig(addr: u64, count: usize) {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
     let base_addr = base();
     let total = total_pages();
     let bitmap = unsafe { bitmap_slice() };
@@ -293,15 +322,24 @@ pub unsafe fn free_phys_contig(addr: u64, count: usize) {
             bitmap[idx / 64] |= 1u64 << (idx % 64);
         }
     }
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
 }
 
 /// Return (total_pages, free_pages) for diagnostic use.
 pub fn stats() -> (usize, usize) {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
     let total = total_pages();
     let bitmap = unsafe { bitmap_slice() };
     let mut free = 0usize;
     for chunk in bitmap.iter() {
         free += chunk.count_ones() as usize;
+    }
+    unsafe {
+        ALLOC_LOCK.unlock();
     }
     (total, free)
 }

@@ -9,6 +9,7 @@
 //! live in a static, not on the stack.
 
 use crate::param::NBPG;
+use arch_common::spinlock::Spinlock;
 
 // PhysicalMemoryMap
 
@@ -350,6 +351,11 @@ impl GlobalBitmapCell {
 static GLOBAL_BITMAP: GlobalBitmapCell = GlobalBitmapCell::new();
 static GLOBAL_ALLOCATOR: AtomicPtr<PhysicalAllocator> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Serializes the global allocator. Leaf lock: the locked bodies only call the
+/// `PhysicalAllocator` methods, never another public `alloc_phys_*`/`free_phys_*`,
+/// so none of them re-enters it.
+static ALLOC_LOCK: Spinlock = Spinlock::new();
+
 struct AllocInstanceCell(UnsafeCell<PhysicalAllocator>);
 unsafe impl Sync for AllocInstanceCell {}
 impl AllocInstanceCell {
@@ -402,16 +408,31 @@ pub fn global_allocator() -> *mut PhysicalAllocator {
 }
 
 pub fn alloc_phys_page() -> Option<u64> {
-    unsafe { (*global_allocator()).alloc_page() }
+    let alloc = global_allocator();
+    unsafe {
+        ALLOC_LOCK.lock();
+        let result = (*alloc).alloc_page();
+        ALLOC_LOCK.unlock();
+        result
+    }
 }
 
 pub fn alloc_phys_contig(count: usize) -> Option<u64> {
-    unsafe { (*global_allocator()).alloc_contig(count) }
+    let alloc = global_allocator();
+    unsafe {
+        ALLOC_LOCK.lock();
+        let result = (*alloc).alloc_contig(count);
+        ALLOC_LOCK.unlock();
+        result
+    }
 }
 
 pub fn free_phys_page(addr: u64) {
+    let alloc = global_allocator();
     unsafe {
-        (*global_allocator()).free_page(addr);
+        ALLOC_LOCK.lock();
+        (*alloc).free_page(addr);
+        ALLOC_LOCK.unlock();
     }
 }
 
@@ -422,20 +443,31 @@ pub fn free_phys_page(addr: u64) {
 /// `addr` must have been previously allocated via `alloc_phys_contig`
 /// with the same count.
 pub fn free_phys_contig(addr: u64, count: usize) {
+    let alloc = global_allocator();
     unsafe {
-        (*global_allocator()).free_contig(addr, count);
+        ALLOC_LOCK.lock();
+        (*alloc).free_contig(addr, count);
+        ALLOC_LOCK.unlock();
     }
 }
 
 /// Number of physical pages currently free (diagnostics / memstat).
 pub fn phys_free_pages() -> usize {
-    unsafe { (*global_allocator()).free_count() }
+    let alloc = global_allocator();
+    unsafe {
+        ALLOC_LOCK.lock();
+        let result = (*alloc).free_count();
+        ALLOC_LOCK.unlock();
+        result
+    }
 }
 
 // Tests — use a small bitmap (256 bits = 256 pages = 1 MB)
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     const TEST_BITS: usize = 256; // enough for our small test regions
@@ -720,5 +752,60 @@ mod tests {
         for p in page..page + 16 {
             assert!(!alloc.is_free(p));
         }
+    }
+
+    /// Cross-CPU stress for the global allocator. Its initialization is
+    /// one-shot, so `init_allocator` is a no-op when an earlier test already set
+    /// it up; the test then runs against whatever range won, because it only ever
+    /// holds a handful of pages at once.
+    #[test]
+    fn test_global_alloc_concurrent() {
+        use self::std::collections::HashSet;
+        use self::std::sync::{Arc, Mutex};
+        use self::std::thread;
+        use self::std::vec::Vec;
+
+        // One-shot initialization in the same shape as `test_global`: a no-op
+        // when an earlier test already set the global allocator up.
+        let mut mmap = PhysicalMemoryMap::new();
+        mmap.add(0x4000_0000, 0x4010_0000);
+        init_allocator(&mmap);
+
+        let before = phys_free_pages();
+        let held: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let held = Arc::clone(&held);
+            handles.push(thread::spawn(move || {
+                for _ in 0..1_000u32 {
+                    let addr = match alloc_phys_page() {
+                        Some(a) => a,
+                        None => continue,
+                    };
+                    {
+                        let mut set = held.lock().expect("held-set mutex poisoned");
+                        assert!(
+                            set.insert(addr),
+                            "page {addr:#x} handed out twice (worker {t})"
+                        );
+                    }
+                    {
+                        let mut set = held.lock().expect("held-set mutex poisoned");
+                        set.remove(&addr);
+                    }
+                    free_phys_page(addr);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(
+            phys_free_pages(),
+            before,
+            "free page count did not return to its start"
+        );
     }
 }

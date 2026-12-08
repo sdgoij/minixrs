@@ -9,6 +9,8 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use arch_common::spinlock::Spinlock;
+
 /// Maximum number of physical memory regions.
 pub const MAX_MMAP_ENTRIES: usize = 64;
 
@@ -76,6 +78,11 @@ static ALLOC_START: AtomicU64 = AtomicU64::new(0);
 static ALLOC_END: AtomicU64 = AtomicU64::new(0);
 static ALLOC_INIT: AtomicBool = AtomicBool::new(false);
 
+/// Serializes the bitmap. Leaf lock: the locked bodies only touch the bitmap and
+/// its window atomics. `free_phys_contig` walks the unlocked per-page helper, so
+/// it cannot re-enter the lock its caller already holds.
+static ALLOC_LOCK: Spinlock = Spinlock::new();
+
 /// Initialize the allocator with a single memory range [base, base+size).
 ///
 /// # Safety
@@ -118,6 +125,18 @@ unsafe fn write_bitmap(chunk: usize, val: u32) {
 
 /// Allocate a single physical page (4KB).
 pub fn alloc_phys_page() -> Option<u64> {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
+    let result = alloc_phys_page_locked();
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
+    result
+}
+
+/// Body of `alloc_phys_page`, run with `ALLOC_LOCK` held.
+fn alloc_phys_page_locked() -> Option<u64> {
     if !ALLOC_INIT.load(Ordering::Acquire) {
         return None;
     }
@@ -153,6 +172,18 @@ pub fn alloc_phys_page() -> Option<u64> {
 ///
 /// Searches across bitmap chunk boundaries for runs longer than 32 pages.
 pub fn alloc_phys_contig(pages: usize) -> Option<u64> {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
+    let result = alloc_phys_contig_locked(pages);
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
+    result
+}
+
+/// Body of `alloc_phys_contig`, run with `ALLOC_LOCK` held.
+fn alloc_phys_contig_locked(pages: usize) -> Option<u64> {
     if pages == 0 || !ALLOC_INIT.load(Ordering::Acquire) {
         return None;
     }
@@ -205,6 +236,17 @@ pub fn alloc_phys_contig(pages: usize) -> Option<u64> {
 ///
 /// `addr` must have been previously returned by `alloc_phys_page`.
 pub unsafe fn free_phys_page(addr: u64) {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
+    free_phys_page_locked(addr);
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
+}
+
+/// Body of `free_phys_page`, run with `ALLOC_LOCK` held.
+fn free_phys_page_locked(addr: u64) {
     let start = ALLOC_START.load(Ordering::Relaxed);
     if addr < start {
         return;
@@ -225,8 +267,14 @@ pub unsafe fn free_phys_page(addr: u64) {
 /// `addr` must have been previously allocated via `alloc_phys_contig`
 /// with the same count.
 pub unsafe fn free_phys_contig(addr: u64, count: usize) {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
     for i in 0..count {
-        unsafe { free_phys_page(addr + (i as u64) * 4096) };
+        free_phys_page_locked(addr + (i as u64) * 4096);
+    }
+    unsafe {
+        ALLOC_LOCK.unlock();
     }
 }
 
@@ -238,6 +286,18 @@ pub fn global_allocator() -> *mut core::ffi::c_void {
 /// Number of free physical pages (bitmap clear bits within the init range).
 /// Number of free physical pages (diagnostics).
 pub fn phys_free_pages() -> usize {
+    unsafe {
+        ALLOC_LOCK.lock();
+    }
+    let result = phys_free_pages_locked();
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
+    result
+}
+
+/// Body of `phys_free_pages`, run with `ALLOC_LOCK` held.
+fn phys_free_pages_locked() -> usize {
     if !ALLOC_INIT.load(Ordering::Acquire) {
         return 0;
     }

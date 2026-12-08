@@ -62,7 +62,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown (x86 + riscv done, no per-process mask yet; aarch64 broadcasts) | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | in progress |
-| SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
+| SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | done |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
@@ -512,6 +512,22 @@ depth-one BKL caller.
   wasm/sim single-CPU. The design text in `.notes/smp.md` and
   `.notes/porting_plan.md` still names the old scaffolding; it is left as
   historical background, not a description of the current code.
+- 2026-12-08: SMP-022 done. Both allocators are now serialized by a leaf
+  `arch_common` ticket lock. `kernel/src/vm.rs` gained `ALLOC_LOCK`, taken for
+  the whole of `alloc_mem`, `free_mem` and the boot-only `mem_init`; the
+  internal `alloc_pages_raw`/`free_pages_raw` stay unlocked. Each arch allocator
+  (`x86_64`, `aarch64`, `riscv64`) gained its own `ALLOC_LOCK` around every
+  public `alloc_phys_*`/`free_phys_*` (and `phys_free_pages`); aarch64
+  `alloc_phys_page` and riscv64 `free_phys_contig` call sibling public actions,
+  so their shared bodies moved behind unlocked helpers and the outer call takes
+  the lock. There is no `arch-sim`/`arch-wasm32` allocator file; sim builds use
+  the same per-arch or kernel paths. Re-entrancy audit: no locked body takes the
+  BKL or the other allocator, and no allocation path is reached from an
+  interrupt handler, so the ticket lock cannot be entered twice on one CPU. New
+  host stress tests (`test_vm_alloc_concurrent`, `test_global_alloc_concurrent`)
+  spawn four threads over the kernel VM pool and the global x86 allocator,
+  checking with a shared `HashSet` that no page is held by two threads at once
+  and that the free-page count returns to its start.
 
 ## SMP-014 design note
 

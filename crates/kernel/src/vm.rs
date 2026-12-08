@@ -1,5 +1,6 @@
 //! Physical memory manager — adapted from `minix/servers/vm/alloc.c`
 
+use arch_common::spinlock::Spinlock;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicI32, Ordering};
 
@@ -66,6 +67,11 @@ static CACHE: CacheCell = CacheCell::new([0i32; PAGE_CACHE_MAX]);
 static CACHE_SZ: AtomicI32 = AtomicI32::new(0);
 static TOTAL: AtomicI32 = AtomicI32::new(0);
 static LAST_SCAN: AtomicI32 = AtomicI32::new(-1);
+
+/// Serializes the free list and page cache. Leaf lock: no locked body takes the
+/// BKL or another allocator, and the internal `alloc_pages_raw`/`free_pages_raw`
+/// helpers never lock, so the public entry points cannot re-enter it.
+static ALLOC_LOCK: Spinlock = Spinlock::new();
 
 pub fn total_pages() -> i32 {
     TOTAL.load(Ordering::Relaxed)
@@ -186,6 +192,9 @@ unsafe fn free_pages_raw(pageno: usize, n: usize) {
 /// Must be called exactly once during boot, before any alloc/free.
 pub unsafe fn mem_init(chunks: &[MemoryChunk]) {
     unsafe {
+        ALLOC_LOCK.lock();
+    }
+    unsafe {
         (*BITS.get()).fill(0);
     }
     CACHE_SZ.store(0, Ordering::Relaxed);
@@ -199,6 +208,9 @@ pub unsafe fn mem_init(chunks: &[MemoryChunk]) {
             TOTAL.fetch_add(chunk.size as i32, Ordering::Relaxed);
         }
     }
+    unsafe {
+        ALLOC_LOCK.unlock();
+    }
 }
 
 /// # Safety
@@ -207,6 +219,9 @@ pub unsafe fn mem_init(chunks: &[MemoryChunk]) {
 pub unsafe fn alloc_mem(clicks: usize, flags: u32) -> u64 {
     if clicks == 0 {
         return NO_MEM;
+    }
+    unsafe {
+        ALLOC_LOCK.lock();
     }
     let align = if flags & PAF_ALIGN64K != 0 {
         64 * 1024 / VM_PAGE_SIZE
@@ -218,6 +233,9 @@ pub unsafe fn alloc_mem(clicks: usize, flags: u32) -> u64 {
     let need = clicks + align;
     let mut page = unsafe { alloc_pages_raw(need, flags) };
     if page == NO_MEM {
+        unsafe {
+            ALLOC_LOCK.unlock();
+        }
         return NO_MEM;
     }
     if align > 0 {
@@ -228,6 +246,9 @@ pub unsafe fn alloc_mem(clicks: usize, flags: u32) -> u64 {
             }
             page += align as u64 - o;
         }
+    }
+    unsafe {
+        ALLOC_LOCK.unlock();
     }
     page
 }
@@ -240,7 +261,9 @@ pub unsafe fn free_mem(base: u64, clicks: u64) {
         return;
     }
     unsafe {
+        ALLOC_LOCK.lock();
         free_pages_raw(base as usize, clicks as usize);
+        ALLOC_LOCK.unlock();
     }
 }
 
@@ -1077,6 +1100,8 @@ pub unsafe extern "C" fn handle_page_fault(fault_addr: u64, error_code: u32) -> 
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
@@ -1325,5 +1350,64 @@ mod tests {
 
             crate::ipc::set_current_proc(core::ptr::null_mut());
         }
+    }
+
+    /// Cross-CPU stress: several host threads hammer `alloc_mem`/`free_mem`.
+    /// The suite runs single-threaded, but an explicit thread here is allowed.
+    ///
+    /// Two invariants are checked. First, no page is ever handed to two threads
+    /// at once: each thread registers every page of its block in a shared set
+    /// before freeing it and removes them just before the free, so a duplicate
+    /// insert means the allocator returned a page that was still in use. Second,
+    /// the free-page count returns to its starting value, so the lock loses no
+    /// pages under contention.
+    #[test]
+    fn test_vm_alloc_concurrent() {
+        use self::std::collections::HashSet;
+        use self::std::sync::{Arc, Mutex};
+        use self::std::thread;
+        use self::std::vec::Vec;
+
+        unsafe {
+            let chunks = [MemoryChunk {
+                base: 0x1000,
+                size: 0x10000,
+            }];
+            mem_init(&chunks);
+        }
+
+        let before = mem_stats().1;
+        let held: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let held = Arc::clone(&held);
+            handles.push(thread::spawn(move || {
+                for i in 0..1_000u32 {
+                    let n = 1 + ((i + t) % 4) as usize;
+                    let page = unsafe { alloc_mem(n, 0) };
+                    assert!(page != NO_MEM, "allocation failed under contention");
+                    {
+                        let mut set = held.lock().expect("held-set mutex poisoned");
+                        for p in page..page + n as u64 {
+                            assert!(set.insert(p), "page {p} handed out twice");
+                        }
+                    }
+                    {
+                        let mut set = held.lock().expect("held-set mutex poisoned");
+                        for p in page..page + n as u64 {
+                            set.remove(&p);
+                        }
+                    }
+                    unsafe { free_mem(page, n as u64) };
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let after = mem_stats().1;
+        assert_eq!(after, before, "free page count did not return to its start");
     }
 }
