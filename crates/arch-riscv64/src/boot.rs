@@ -77,7 +77,9 @@ pub unsafe fn init_phys_allocator(info: &BootInfo) {
 /// Only the boot hart should proceed; other harts should park.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn early_init(hart_id: u64, dtb_ptr: u64) {
-    // Only hart 0 proceeds for now (SMP later in Phase 19.x)
+    // The boot hart continues booting; a non-boot hart parks here in `wfi`
+    // until the BSP starts it through SBI HSM `hart_start`, which enters at
+    // the AP entry (`ap_entry`/`ap_main` in `kernel-boot/src/riscv64.rs`).
     if hart_id != 0 {
         loop {
             unsafe {

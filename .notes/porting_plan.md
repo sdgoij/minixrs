@@ -631,7 +631,7 @@ The Rust port targets three architectures:
 - [x] **3.6 — Port `minix/kernel/glo.h` global variables**
   - Source: `.refs/minix-3.3.0/minix/kernel/glo.h`
   - Kernel info structs: `KInfo`, `Machine`, `KMessages`, `LoadInfo`, `KRandomness`, `MinixKernInfo`
-  - Config globals: `SYSTEM_HZ` (AtomicU32=60), `CONFIG_NO_APIC`, `CONFIG_APIC_TIMER_X`, `CONFIG_NO_SMP` (AtomicBool)
+  - Config globals: `SYSTEM_HZ` (AtomicU32=60), `CONFIG_NO_APIC`, `CONFIG_APIC_TIMER_X`
   - VM globals: `VM_RUNNING`, `CATCH_PAGEFAULTS`, `KERNEL_MAY_ALLOC` (AtomicBool), `LOST_TICKS` (AtomicU32), `VMREQUEST`
   - Timing globals: `BOOTTIME` (AtomicU64), `VERBOSEBOOT` (AtomicU32)
   - Feature flags: `MINIX_FEATURE_FLAGS` (AtomicU32), `MINIX_KERNINFO_USER` (AtomicU64)

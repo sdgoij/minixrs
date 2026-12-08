@@ -21,9 +21,6 @@ pub static SYSTEM_HZ: AtomicU32 = AtomicU32::new(60);
 pub static CONFIG_NO_APIC: AtomicBool = AtomicBool::new(false);
 pub static CONFIG_APIC_TIMER_X: AtomicU32 = AtomicU32::new(0);
 
-/// SMP configuration.
-pub static CONFIG_NO_SMP: AtomicBool = AtomicBool::new(true);
-
 // Wrapper types for struct statics
 
 pub struct KInfoCell(UnsafeCell<KInfo>);
@@ -493,7 +490,6 @@ mod tests {
         assert_eq!(SYSTEM_HZ.load(Ordering::Relaxed), 60);
         assert!(!CONFIG_NO_APIC.load(Ordering::Relaxed));
         assert_eq!(CONFIG_APIC_TIMER_X.load(Ordering::Relaxed), 0);
-        assert!(CONFIG_NO_SMP.load(Ordering::Relaxed));
     }
 
     #[test]

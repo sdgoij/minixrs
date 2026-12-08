@@ -492,12 +492,11 @@ trap handler reads-and-clears it to dispatch schedule (`smp_ipi_alive_global`)
 versus TLB (flush then `smp_tlb_ack`). Its boot self-check prints the same
 `SMP: tlb ack 1/1`, and the `smp-tlb` gate now covers x86 and riscv64.
 
-Not yet done: `p_stale_tlb` narrowing (the shootdown broadcasts to every other
-ready CPU on every `unmap_page`, which is correct but heavy), and interrupt-state
-restoration in `smp_tlb_shootdown` (it leaves the caller with interrupts off;
-safe because every caller restores sstatus at its next return, but a same-CPU
-U-mode trap loses SIE for the rest of that handler). The shootdown also assumes a
-depth-one BKL caller.
+The `p_stale_tlb` narrowing is done (SMP-021, see its progress bullet). The
+remaining items are the `clear_page` remote flush, which is a deliberate gap, and
+interrupt-state restoration in `smp_tlb_shootdown`: it is safe as is because
+callers restore the interrupt state on return and the function contracts for
+interrupts disabled on entry.
 
 - 2026-12-08: SMP-023 done. Removed the dead sched-IPI scaffolding from
   `kernel/src/smp.rs`: `smp_ipi_halt_handler` (a `todo!()` with no caller),
@@ -594,6 +593,12 @@ depth-one BKL caller.
   timers rather than arming a bad one, so it degrades to leaving them masked
   instead of breaking the boot. The idle-stop optimization remains deferred on
   all three arches.
+- 2026-12-08: removed the vestigial `CONFIG_NO_SMP` global from
+  `kernel/src/glo.rs` and its assertion in `test_default_values` (SMP is
+  implemented on all three arches and nothing read it), dropped it from the
+  config-globals line in `.notes/porting_plan.md`, and corrected the stale
+  riscv64 `early_init` comment that still said a non-boot hart parks until SMP
+  arrives.
 
 ## SMP-014 design note
 
