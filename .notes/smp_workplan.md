@@ -64,8 +64,8 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
-| SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | queued |
-| SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | queued |
+| SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
+| SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
 | SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | queued |
 | SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-026a | queued |
 | SMP-027 | M5 | Per-CPU idle procs and the AP schedule loop | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | queued |
@@ -347,6 +347,36 @@ scratch register that would clobber a syscall argument.
   workspace tests all ok (kernel 439, xtask 222), workspace clippy clean,
   `cargo test -p xtask` and `just check` green.
 
+SMP-024 and SMP-025 landed the recursive BKL on x86_64 and aarch64. Each arch
+found a per-CPU `bkl_depth` in its existing storage (GS on x86, TPIDR_EL1 on
+aarch64) and added `bkl_enter`/`bkl_exit`/`bkl_release_all` in its HAL; the
+ticket lock is now real on both (`CONFIG_SMP = true`, `CONFIG_MAX_CPUS = 32` on
+x86, an always-real `arch_common` lock on aarch64). Acquire is the first call in
+every C-level entry: x86 `syscall_handler_c`, the timer/serial/keyboard/mouse ISR
+entries (asm calls around the C callback), the page-fault entry and the schedule
+IPI; aarch64 `el1_irq_handler_c`, `el0_svc_handler`, `el0_pf_handler`.
+
+The subtle point that both arches needed: a nested kernel entry that switches to
+a user frame must release the whole depth, not one level. x86 reaches `restore`,
+which calls `bkl_release_all`; aarch64 has no `restore`, so `bkl_leave_for_frame`
+reads SPSR at frame offset 264 and releases all when the resume mode is EL0,
+otherwise exits one level. Both all-blocked idle loops (`sti; hlt` on x86,
+`daifclr; wfe` on aarch64) now release the BKL around the sleep and reacquire on
+wake, or an AP would spin behind a sleeping lock holder.
+
+Recorded gap: a kernel-mode #PF that is handled and later resumed at RPL 0 would
+continue without the BKL. `KNOWN_ISSUES` item 5 keeps that forwarding path
+dormant (kernel copies pre-check and return `EFAULT`); a comment in x86 `restore`
+records it for SMP-027. `exception_gpf_entry` deliberately does not take the
+BKL because its fatal path spins with interrupts enabled.
+
+Validation: x86 and aarch64 `gate smp`, `gate smp-ipi`, `gate qemu`, `gate boot`
+and `gate image` all pass; riscv64 `gate smp-ipi`, `gate boot` still pass
+(unchanged tree); `cargo test --workspace`, workspace clippy and `just check`
+green. A first riscv `smp-ipi` attempt failed in `dynlib-riscv64` only because it
+ran concurrently with a second gate against the same `target/`; re-run alone it
+passes.
+
 ## SMP-014 design note
 
 The AP trampoline is assembled by `kernel-boot/build.rs` (not
@@ -553,3 +583,34 @@ Placement, per entry point:
 until SMP-026a gives it a per-hart kernel stack and logical id: its trap entry
 uses a single `__boot_stack_top` and `current_cpu_index()` returns 0, so a
 per-CPU depth would be shared between harts.
+
+## SMP-026a design note: riscv per-hart identity
+
+Investigated, not yet implemented. The trap vector (`trap_asm.rs`) uses a single
+`__boot_stack_top` for U-mode traps and keeps the interrupted t0 in `sscratch`,
+so an AP taking a U-mode trap would run on the BSP's kernel stack. The plan:
+
+- Make `sscratch` mean "this hart's kernel-stack top" while in U-mode and `0`
+  while in S-mode. Entry: `csrrw t0, sscratch, t0`; `beqz t0` means S-mode (keep
+  sp), non-zero is the U-mode top. After the t0 fixup, `csrw sscratch, zero` so a
+  nested S-mode trap takes the S-mode branch. On exit, re-arm SPP-conditionally:
+  `sscratch = sp + 296` for a U-mode return, `0` otherwise.
+- Publish identity by explicit index, not through `current_cpu_index`: add
+  `publish_identity(logical, hart, stack_top)` writing `PERCPU[logical].hart_id`
+  and `.kernel_stack_top` with a release fence. The BSP calls it for CPU 0 after
+  `init_cpulocals`; `ap_main` calls it before `ap_mark_ready` and before SIE, then
+  sets `sscratch = 0`.
+- `current_cpu_index()` becomes a pure function over the current `sp`: range-check
+  `sp` against `PERCPU[*].kernel_stack_top - STACK_SIZE`, falling back to 0. At
+  MAX_CPUS = 8 the linear scan is acceptable. Extract it as a pure helper so the
+  host suite can test empty/equal/last-byte/two-range/out-of-range cases.
+- `switch_to_user` must set `sscratch` to the target's `kernel_stack_top` (it
+  bypasses the trap epilogue). `hal::cpu_id()` (reads `mhartid`) stays off the
+  identity path.
+
+SMP-026b then adds `bkl_depth` to `PerCpuStorage`, `bkl_enter`/`bkl_exit` in the
+HAL, and wraps `trap_handler` (enter first, release on every return; the fatal
+`wfi` loops are terminal). One correctness item carries over: the trap asm
+enables SIE for U-mode traps before the handler runs, so the BKL must be taken
+with interrupts masked (bracket with `irq_save`/`irq_restore` or move the SIE
+enable); the S-mode IPI path from `wfi` already has SIE=0.

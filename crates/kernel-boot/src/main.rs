@@ -209,9 +209,14 @@ pub unsafe extern "C" fn kmain() -> ! {
 /// from the LAPIC, so the 8259 EOI inside `eoi()` would not acknowledge it.
 #[cfg(all(not(test), target_os = "minix", target_arch = "x86_64"))]
 unsafe extern "C" fn sched_ipi_c_handler() {
+    // The IPI arrives with interrupts off. Hold the BKL across the accounting
+    // and EOI so the scheduler state it touches is serialized on every CPU.
+    // This handler always returns, so enter here and exit before returning.
+    unsafe { arch_x86_64::hal::bkl_enter() };
     kernel::smp::smp_ipi_alive();
     // SAFETY: called from the LAPIC schedule-IPI handler in ring 0.
     unsafe { arch_x86_64::apic::eoi_lapic() };
+    unsafe { arch_x86_64::hal::bkl_exit() };
 }
 
 /// Poll `smp_ipi_alive_count(cpu)` until the AP has taken the schedule IPI or
@@ -978,12 +983,34 @@ pub unsafe extern "C" fn isr_deliver_msg(next: *mut kernel::proc::Proc) {
 /// by saving the current process's state, re-enqueuing it, and picking
 /// the next runnable process via the scheduler.
 ///
+/// Holds the BKL for the whole syscall. Syscall entry clears IF (SFMASK), so
+/// the lock is taken with interrupts off. The switch path calls `restore`,
+/// which never returns here and releases the BKL itself.
+///
 /// # Safety
 ///
 /// `saved` must point to a valid register save area on the kernel stack.
 /// The current CPU local storage must have a valid process pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syscall_handler_c(saved: *const u64) {
+    // SAFETY: entry has interrupts off and `saved` is a valid kernel-stack
+    // frame; the CPU does not already hold the lock at syscall entry.
+    unsafe { arch_x86_64::hal::bkl_enter() };
+    // SAFETY: same contract as this wrapper.
+    unsafe { syscall_handler_body(saved) };
+    // SAFETY: the body ran to completion on a returning path, so it holds
+    // exactly one BKL depth to release.
+    unsafe { arch_x86_64::hal::bkl_exit() };
+}
+
+/// Syscall dispatch and scheduling, run with the BKL held by
+/// `syscall_handler_c`. Returns normally on the same-process path; the switch
+/// path calls `restore`, which never returns.
+///
+/// # Safety
+///
+/// Same as `syscall_handler_c`.
+unsafe fn syscall_handler_body(saved: *const u64) {
     #[allow(unused_unsafe)]
     unsafe {
         let nr = core::ptr::read_volatile(saved) as usize;
@@ -1097,7 +1124,13 @@ pub unsafe extern "C" fn syscall_handler_c(saved: *const u64) {
                 // No runnable processes — halt CPU until interrupt.
                 // To keep real hardware compatibility, enable interrupts
                 // before hlt and disable after.
+                // SAFETY: idle is a documented safe point; drop the BKL so
+                // another CPU can enter while this one sleeps, then reacquire
+                // on wake.
+                unsafe { arch_x86_64::hal::bkl_release_all() };
                 core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+                // SAFETY: reacquire after the halt; interrupts are off again.
+                unsafe { arch_x86_64::hal::bkl_enter() };
                 // Retry after interrupt
                 continue;
             }

@@ -371,8 +371,119 @@ impl Default for Spinlock {
     }
 }
 
-pub unsafe fn bkl_lock() {}
-pub unsafe fn bkl_unlock() {}
+/// The one big kernel lock every kernel entry contends for.
+///
+/// `arch_common::spinlock::Spinlock` is always a real ticket lock (it does not
+/// read `CONFIG_SMP`), so the recursion depth in per-CPU storage is what keeps
+/// a same-CPU interrupt from deadlocking against the lock it interrupted.
+static BKL: arch_common::spinlock::Spinlock = arch_common::spinlock::Spinlock::new();
+
+/// Acquire the big kernel lock without touching the recursion depth.
+///
+/// This is the raw lock; `bkl_enter`/`bkl_exit` are the balanced pair that
+/// kernel entries use. A caller that drops and reacquires the lock (the `smp`
+/// wait loops) must pair every `bkl_unlock` with a matching `bkl_lock` before
+/// its enclosing `bkl_exit`, so the ticket count stays balanced and the depth
+/// still reaches zero at the handler's single release point.
+///
+/// # Safety
+///
+/// The caller must not already hold the lock through a path that will also call
+/// `bkl_enter`; interrupts must be masked so a same-CPU IRQ cannot spin for a
+/// ticket this acquire has not yet been granted.
+pub unsafe fn bkl_lock() {
+    // SAFETY: the caller guarantees it does not already hold the ticket lock.
+    unsafe {
+        BKL.lock();
+    }
+}
+
+/// Release the big kernel lock without touching the recursion depth.
+///
+/// See `bkl_lock` for the balanced drop-and-reacquire rule.
+///
+/// # Safety
+///
+/// The caller must hold the lock.
+pub unsafe fn bkl_unlock() {
+    // SAFETY: the caller guarantees it holds the ticket lock.
+    unsafe {
+        BKL.unlock();
+    }
+}
+
+/// Take the big kernel lock, counting a nested entry instead of relocking.
+///
+/// Interrupts are already masked on every kernel entry (DAIF.I at reset and on
+/// an exception), so this is the first call in the C handler and it must not
+/// mask them again: the recursion is what makes a same-CPU interrupt safe.
+///
+/// # Safety
+///
+/// Must be called with interrupts masked on this CPU, and paired with exactly
+/// one `bkl_exit` on the path back to the interrupted context.
+pub unsafe fn bkl_enter() {
+    let depth = crate::cpulocals::bkl_depth();
+    if depth == 0 {
+        // SAFETY: this is the outermost entry on this CPU, so the lock is not
+        // already held by this CPU; interrupts are masked per the contract.
+        unsafe {
+            bkl_lock();
+        }
+    }
+    // SAFETY: called on this CPU with interrupts masked, so no nested entry can
+    // change the depth concurrently.
+    unsafe {
+        crate::cpulocals::set_bkl_depth(depth + 1);
+    }
+}
+
+/// Leave the big kernel lock, releasing it when the outermost entry exits.
+///
+/// # Safety
+///
+/// Must be paired with a preceding `bkl_enter` on this CPU, with interrupts
+/// still masked.
+pub unsafe fn bkl_exit() {
+    let depth = crate::cpulocals::bkl_depth();
+    debug_assert!(depth > 0, "bkl_exit without a matching bkl_enter");
+    let depth = depth - 1;
+    // SAFETY: called on this CPU with interrupts masked, so no nested entry can
+    // change the depth concurrently.
+    unsafe {
+        crate::cpulocals::set_bkl_depth(depth);
+    }
+    if depth == 0 {
+        // SAFETY: the outermost `bkl_enter` on this CPU took the lock, so this
+        // CPU holds it now.
+        unsafe {
+            bkl_unlock();
+        }
+    }
+}
+
+/// Drop the whole recursion depth and release the lock once.
+///
+/// Used by a path that abandons the kernel stack without unwinding its nested
+/// entries. aarch64 has no such path yet; the function exists so kernel code
+/// that reaches it on x86 stays architecture-neutral.
+///
+/// # Safety
+///
+/// Must be called on this CPU with interrupts masked, on a path that will not
+/// also run the matching `bkl_exit` calls.
+pub unsafe fn bkl_release_all() {
+    if crate::cpulocals::bkl_depth() != 0 {
+        // SAFETY: called on this CPU with interrupts masked.
+        unsafe {
+            crate::cpulocals::set_bkl_depth(0);
+        }
+        // SAFETY: a non-zero depth means this CPU holds the lock.
+        unsafe {
+            bkl_unlock();
+        }
+    }
+}
 
 /// Read a u64 field from a raw trap frame at the given byte offset.
 ///

@@ -14,7 +14,7 @@
 //! - Run queue arrays sized by `NR_SCHED_QUEUES` (16)
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
 /// Number of scheduling priority queues.
 pub const NR_SCHED_QUEUES: usize = 16;
@@ -94,6 +94,12 @@ pub struct CpuLocalVars {
     /// stack. Read back when the iretq frame is built and by
     /// `save_proc_regs`/`save_fault_context` through `saved_user_rsp()`.
     pub saved_user_rsp: u64,
+    /// This CPU's Big Kernel Lock recursion depth, maintained by
+    /// `hal::bkl_enter`/`bkl_exit`. A same-CPU interrupt taken while kernel
+    /// code holds the lock only bumps the depth, so it cannot spin against
+    /// itself; the lock is taken on the 0 to 1 transition and released on 1 to
+    /// 0. Appended last so no field offset used by the naked asm shifts.
+    pub bkl_depth: AtomicU32,
 }
 
 impl Default for CpuLocalVars {
@@ -117,6 +123,7 @@ impl Default for CpuLocalVars {
             cpu_index: 0,
             kernel_stack_top: 0,
             saved_user_rsp: 0,
+            bkl_depth: AtomicU32::new(0),
         }
     }
 }
@@ -401,6 +408,7 @@ impl CpuLocalVarsCell {
             cpu_index: 0,
             kernel_stack_top: 0,
             saved_user_rsp: 0,
+            bkl_depth: AtomicU32::new(0),
         }))
     }
     fn get(&self) -> *mut CpuLocalVars {
@@ -509,6 +517,7 @@ pub unsafe fn init_cpulocals() {
             (*vars).cpu_index = 0;
             (*vars).kernel_stack_top = 0;
             (*vars).saved_user_rsp = 0;
+            (*vars).bkl_depth.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -571,6 +580,35 @@ pub unsafe fn set_cpulocal_proc_ptr(p: *mut core::ffi::c_void) {
     }
 }
 
+/// Return the calling CPU's Big Kernel Lock recursion depth.
+///
+/// Resolves through `current_cpu_index()` (GS-backed on the kernel target,
+/// pinned to logical CPU 0 on the host). The per-CPU storage lives in BSS and
+/// the index is always in range, so this always reads a valid record.
+pub fn bkl_depth() -> u32 {
+    // SAFETY: `current_cpu_index` is always in range, so the pointer names a
+    // valid static entry (null only if the range check failed, which it cannot).
+    let vars = unsafe { cpu_local_vars(current_cpu_index()) };
+    if vars.is_null() {
+        return 0;
+    }
+    // SAFETY: `vars` is non-null and points at this CPU's static storage;
+    // `bkl_depth` is an `AtomicU32` reached through a raw field pointer.
+    unsafe { (*vars).bkl_depth.load(Ordering::Relaxed) }
+}
+
+/// Set the calling CPU's Big Kernel Lock recursion depth.
+pub fn set_bkl_depth(val: u32) {
+    // SAFETY: `current_cpu_index` is always in range, so the pointer names a
+    // valid static entry (null only if the range check failed, which it cannot).
+    let vars = unsafe { cpu_local_vars(current_cpu_index()) };
+    if vars.is_null() {
+        return;
+    }
+    // SAFETY: `vars` is non-null and points at this CPU's static storage.
+    unsafe { (*vars).bkl_depth.store(val, Ordering::Relaxed) };
+}
+
 // Tests
 
 #[cfg(test)]
@@ -595,6 +633,18 @@ mod tests {
         assert_eq!(v.cpu_index, 0);
         assert_eq!(v.kernel_stack_top, 0);
         assert_eq!(v.saved_user_rsp, 0);
+        assert_eq!(v.bkl_depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_bkl_depth_accessors() {
+        // The host pins every access to logical CPU 0, so a set/get roundtrip
+        // returns what was stored. Restore the starting value: the storage is
+        // shared process-wide and tests run single-threaded.
+        let saved = bkl_depth();
+        set_bkl_depth(3);
+        assert_eq!(bkl_depth(), 3);
+        set_bkl_depth(saved);
     }
 
     #[test]

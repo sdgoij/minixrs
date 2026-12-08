@@ -37,6 +37,14 @@ pub struct PerCpuStorage {
     pub run_q_tail: [*mut core::ffi::c_void; NR_SCHED_QUEUES],
     /// Non-zero while this CPU runs its idle loop (atomic: read across CPUs).
     pub cpu_is_idle: AtomicU32,
+    /// Big kernel lock recursion depth on this CPU.
+    ///
+    /// Zero means the lock is not held; a nested kernel entry (an IRQ taken
+    /// while this CPU already holds the BKL) increments it instead of relocking,
+    /// so a same-CPU interrupt cannot deadlock against the lock it interrupted.
+    /// Only this CPU reads or writes it, with interrupts off, so a relaxed
+    /// atomic is enough.
+    pub bkl_depth: AtomicU32,
 }
 
 pub struct BootCpuStorageCell(UnsafeCell<PerCpuStorage>);
@@ -62,6 +70,7 @@ pub static PERCPU: [BootCpuStorageCell; MAX_CPUS] = [const {
         run_q_head: [core::ptr::null_mut(); NR_SCHED_QUEUES],
         run_q_tail: [core::ptr::null_mut(); NR_SCHED_QUEUES],
         cpu_is_idle: AtomicU32::new(0),
+        bkl_depth: AtomicU32::new(0),
     })
 }; MAX_CPUS];
 
@@ -216,6 +225,35 @@ pub unsafe fn set_tsc_ctr_switch(val: u64) {
     }
 }
 
+/// This CPU's big kernel lock recursion depth, zero when the lock is not held.
+///
+/// Resolved through [`current_cpu_index`], so it reads the calling CPU's own
+/// block. Interrupts are off on every path that calls this, so a relaxed load
+/// cannot race a write from the same CPU.
+pub fn bkl_depth() -> u32 {
+    // SAFETY: `current_storage()` is a valid `PERCPU` entry for this CPU.
+    unsafe {
+        (*current_storage())
+            .bkl_depth
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Store this CPU's big kernel lock recursion depth.
+///
+/// # Safety
+///
+/// Must be called on the CPU that owns the storage, with interrupts disabled so
+/// a nested entry cannot change the depth underneath the write.
+pub unsafe fn set_bkl_depth(depth: u32) {
+    // SAFETY: `current_storage()` is a valid `PERCPU` entry for this CPU.
+    unsafe {
+        (*current_storage())
+            .bkl_depth
+            .store(depth, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +286,16 @@ mod tests {
     #[test]
     fn test_percpu_out_of_range_is_null() {
         assert!(unsafe { percpu(MAX_CPUS) }.is_null());
+    }
+
+    #[test]
+    fn test_bkl_depth_roundtrip() {
+        unsafe {
+            let before = bkl_depth();
+            set_bkl_depth(before + 1);
+            assert_eq!(bkl_depth(), before + 1);
+            set_bkl_depth(before);
+        }
     }
 
     #[test]

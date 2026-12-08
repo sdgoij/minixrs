@@ -643,10 +643,15 @@ pub unsafe extern "C" fn exception_page_fault_entry() {
         "push   rcx",
         "push   rbx",
         "push   rax",
-        // Persist the faulting context in the faulting process's p_reg.
-        "mov    rdi, rsp",
         // Align RSP to 16 bytes for the ABI before calling Rust functions.
         "sub    rsp, 8",
+        // Take the BKL before touching process state. Every exit below either
+        // calls `restore`, which releases the whole depth, or halts.
+        "call   {bkl_enter}",
+        // Persist the faulting context in the faulting process's p_reg.
+        // bkl_enter clobbered rdi, so recompute the frame base, which sits 8
+        // bytes above the aligned RSP (above the 15 GPR pushes).
+        "lea    rdi, [rsp + 8]",
         "call   save_fault_context",
         // Read CR2 into rdi (first arg = fault_addr).
         "mov    rdi, cr2",
@@ -684,6 +689,7 @@ pub unsafe extern "C" fn exception_page_fault_entry() {
         "1:",
         "cli",
         "hlt",
+        bkl_enter = sym crate::hal::bkl_enter,
     );
 }
 
@@ -792,6 +798,10 @@ pub unsafe extern "C" fn ipi_noop_entry() {
 ///
 /// Must be called only during early boot on the BSP, before SMP is initialized.
 pub unsafe extern "C" fn exception_gpf_entry() {
+    // Deliberately does not take the BKL: the fatal path (a kernel-mode fault)
+    // spins with interrupts enabled, and holding the lock there would wedge
+    // every other CPU. The handled user-mode path calls `restore`, whose
+    // `bkl_release_all` is a no-op because user mode never holds the lock.
     core::arch::naked_asm!(
         // Conditional swapgs, as the page-fault entry does and for the same
         // reason: the handlers below read CPU-local state through GS, and a
@@ -1035,6 +1045,14 @@ pub unsafe extern "C" fn restore(proc_ptr: *const u8) -> ! {
 
         // from p_reg and load all user registers.
         "mov    r15, rdi",
+        // Release the BKL for the process being resumed: this path abandons the
+        // kernel stack without unwinding the matching `bkl_enter` frames, so
+        // drop the whole per-CPU depth and unlock once. Clobbering caller-saved
+        // registers is safe here because they are reloaded from p_reg below and
+        // r15 (proc_ptr) is preserved.
+        // Known latent gap: a handled kernel-mode #PF later resumed at RPL 0
+        // continues without the BKL (KNOWN_ISSUES item 5 keeps that path dormant).
+        "call   {bkl_release_all}",
         // Mask IRQ 0 (PIT timer) — covers the entire swapgs → iretq window.
         "in     al, 0x21",
         "or     al, 0x01",
@@ -1134,6 +1152,7 @@ pub unsafe extern "C" fn restore(proc_ptr: *const u8) -> ! {
         "iretq",
         tls_off = sym TLS_FS_BASE_OFF,
         fpu_off = sym FPU_STATE_OFF,
+        bkl_release_all = sym crate::hal::bkl_release_all,
     );
 }
 

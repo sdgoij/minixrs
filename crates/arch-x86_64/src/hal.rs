@@ -475,6 +475,61 @@ pub unsafe fn bkl_unlock() {
     unsafe { crate::spinlock::bkl_unlock() }
 }
 
+/// Enter the Big Kernel Lock, tracking per-CPU recursion.
+///
+/// Callers must have interrupts already disabled: the ticket must not be taken
+/// while a same-CPU interrupt could ask for it. Every x86 kernel entry arrives
+/// with IF=0 (interrupt gate, or the syscall `SFMASK`), so this is the first
+/// call in the C handler. A CPU that already holds the lock, which is a
+/// same-CPU interrupt inside kernel code, only bumps the depth and never spins
+/// against itself.
+///
+/// # Safety
+///
+/// Must be paired with `bkl_exit`, or with `bkl_release_all` on a path that
+/// abandons the kernel stack (x86 `restore`).
+pub unsafe extern "C" fn bkl_enter() {
+    let d = crate::cpulocals::bkl_depth();
+    if d == 0 {
+        // SAFETY: the depth was 0, so this CPU does not hold the lock.
+        unsafe { bkl_lock() };
+    }
+    crate::cpulocals::set_bkl_depth(d + 1);
+}
+
+/// Leave the Big Kernel Lock, releasing it when the last depth exits.
+///
+/// # Safety
+///
+/// Must match an earlier `bkl_enter` on this CPU.
+pub unsafe extern "C" fn bkl_exit() {
+    let d = crate::cpulocals::bkl_depth();
+    debug_assert!(d > 0, "bkl_exit without a matching bkl_enter");
+    let d = d - 1;
+    crate::cpulocals::set_bkl_depth(d);
+    if d == 0 {
+        // SAFETY: the depth reached 0, so this CPU holds the lock.
+        unsafe { bkl_unlock() };
+    }
+}
+
+/// Drop the full Big Kernel Lock depth and unlock once if it was held.
+///
+/// Used by x86 `restore`, which abandons the kernel stack without unwinding the
+/// matching `bkl_enter` frames. It unlocks only when the depth was non-zero, so
+/// resuming a context that never held the lock leaves the ticket untouched.
+///
+/// # Safety
+///
+/// Only for a path that will not run the matching `bkl_exit` calls.
+pub unsafe extern "C" fn bkl_release_all() {
+    if crate::cpulocals::bkl_depth() != 0 {
+        crate::cpulocals::set_bkl_depth(0);
+        // SAFETY: the depth was non-zero, so this CPU holds the lock.
+        unsafe { bkl_unlock() };
+    }
+}
+
 // x86_64 TrapFrame byte offsets (each field is 8 bytes):
 //   0: rax,   8: rbx,  16: rcx,  24: rdx,  32: rsi,  40: rdi
 //  48: r8,   56: r9,   64: r10,  72: r11,  80: r12,  88: r13

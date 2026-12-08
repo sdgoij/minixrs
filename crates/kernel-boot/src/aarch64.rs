@@ -667,12 +667,16 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                 // notifications (GETKSIG) while real IPC messages — such as
                 // PM_FORK — sit undelivered, livelocking the system.
                 loop {
+                    // Drop the BKL while sleeping so another CPU can enter the
+                    // kernel, then reacquire it before resuming kernel work.
                     // Unmask IRQ so wfi sleeps until the timer fires, then
                     // re-mask before resuming kernel work.
                     unsafe {
+                        kernel::hal::bkl_release_all();
                         core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
                         arch_aarch64::hal::hlt();
                         core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+                        kernel::hal::bkl_enter();
                     }
                     if let Some(next_proc) = unsafe { kernel::sched::pick_proc() } {
                         unsafe {

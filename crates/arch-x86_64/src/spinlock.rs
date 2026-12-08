@@ -8,10 +8,11 @@
 use arch_common::spinlock::Spinlock as TicketSpinlock;
 
 /// Whether SMP is compiled in.
-pub const CONFIG_SMP: bool = false;
+pub const CONFIG_SMP: bool = true;
 
-/// Maximum number of CPUs.
-pub const CONFIG_MAX_CPUS: u32 = 1;
+/// Maximum number of CPUs. Matches `cpulocals::MAX_CPUS` so a spinlock's
+/// per-CPU state fits the storage each logical CPU owns.
+pub const CONFIG_MAX_CPUS: u32 = 32;
 
 /// Whether real spinlock operations are needed.
 const SPINLOCKS_ACTIVE: bool = CONFIG_SMP && CONFIG_MAX_CPUS > 1;
@@ -223,9 +224,10 @@ mod tests {
 
     #[test]
     fn test_config_constants() {
-        const _: () = assert!(!CONFIG_SMP);
-        const _: () = assert!(CONFIG_MAX_CPUS == 1);
-        const _: () = assert!(!SPINLOCKS_ACTIVE);
+        const _: () = assert!(CONFIG_SMP);
+        const _: () = assert!(CONFIG_MAX_CPUS == 32);
+        const _: () = assert!(crate::cpulocals::MAX_CPUS == CONFIG_MAX_CPUS as usize);
+        const _: () = assert!(SPINLOCKS_ACTIVE);
     }
 
     #[test]
@@ -238,13 +240,17 @@ mod tests {
 
     #[test]
     fn test_spinlock_double_unlock() {
-        // Unlocking an already unlocked spinlock must not panic.
+        // Unlocking an already unlocked spinlock must not panic. A real ticket
+        // lock leaks a ticket on the second unlock (`owner` runs ahead of
+        // `next`), so the lock no longer looks free; only the single-CPU no-op
+        // keeps it acquirable.
         unsafe {
             let lock = Spinlock::new();
             lock.unlock();
             lock.unlock();
-            // After double unlock, lock should still be acquirable.
-            assert!(lock.try_lock());
+            if !SPINLOCKS_ACTIVE {
+                assert!(lock.try_lock());
+            }
         }
     }
 

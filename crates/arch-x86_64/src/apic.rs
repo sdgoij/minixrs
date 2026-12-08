@@ -1516,7 +1516,11 @@ pub unsafe extern "C" fn timer_isr_entry() {
         "push r12",
         "push r13",
         "push r14",
-        "push r15",
+        "push   r15",
+
+        // Take the BKL for the handler. Interrupts are off on entry; the
+        // user-mode path reaches `restore`, which releases the whole depth.
+        "call   {bkl_enter}",
 
         // Call the C handler (timer callback + EOI).
         "call   {c_handler}",
@@ -1571,6 +1575,8 @@ pub unsafe extern "C" fn timer_isr_entry() {
         // into kernel text at the interrupted RIP, corrupting code and
         // causing an observed ud2 at RIP=0x13.)
         "1:",
+        // Kernel-mode return: drop the recursion this ISR took.
+        "call   {bkl_exit}",
         "pop    r15",
         "pop    r14",
         "pop    r13",
@@ -1594,6 +1600,8 @@ pub unsafe extern "C" fn timer_isr_entry() {
         "ret",
 
         c_handler = sym timer_isr_c_handler,
+        bkl_enter = sym crate::hal::bkl_enter,
+        bkl_exit = sym crate::hal::bkl_exit,
     )
 }
 
@@ -1672,6 +1680,10 @@ pub unsafe extern "C" fn serial_isr_entry() {
         "push r14",
         "push r15",
 
+        // Take the BKL for the handler. Interrupts are off on entry; the
+        // user-mode path reaches `restore`, which releases the whole depth.
+        "call   {bkl_enter}",
+
         // Call the registered C handler.
         "lea    rax, [rip + {handler}]",
         "mov    rax, [rax]",
@@ -1726,6 +1738,8 @@ pub unsafe extern "C" fn serial_isr_entry() {
         // built on the stack so rcx/r11 survive for the interrupted kernel
         // code).
         "1:",
+        // Kernel-mode return: drop the recursion this ISR took.
+        "call   {bkl_exit}",
         "pop    r15",
         "pop    r14",
         "pop    r13",
@@ -1749,6 +1763,8 @@ pub unsafe extern "C" fn serial_isr_entry() {
         "ret",
 
         handler = sym SERIAL_ISR_HANDLER,
+        bkl_enter = sym crate::hal::bkl_enter,
+        bkl_exit = sym crate::hal::bkl_exit,
     )
 }
 
@@ -1857,6 +1873,10 @@ pub unsafe extern "C" fn kbd_isr_entry() {
         "push r14",
         "push r15",
 
+        // Take the BKL for the handler. Interrupts are off on entry; the
+        // user-mode path reaches `restore`, which releases the whole depth.
+        "call   {bkl_enter}",
+
         // Call the registered C handler.
         "lea    rax, [rip + {handler}]",
         "mov    rax, [rax]",
@@ -1902,6 +1922,8 @@ pub unsafe extern "C" fn kbd_isr_entry() {
         "jmp    2b",
 
         "1:",
+        // Kernel-mode return: drop the recursion this ISR took.
+        "call   {bkl_exit}",
         "pop    r15",
         "pop    r14",
         "pop    r13",
@@ -1925,6 +1947,8 @@ pub unsafe extern "C" fn kbd_isr_entry() {
         "ret",
 
         handler = sym KBD_ISR_HANDLER,
+        bkl_enter = sym crate::hal::bkl_enter,
+        bkl_exit = sym crate::hal::bkl_exit,
     )
 }
 
@@ -2013,6 +2037,10 @@ pub unsafe extern "C" fn mouse_isr_entry() {
         "push r14",
         "push r15",
 
+        // Take the BKL for the handler. Interrupts are off on entry; the
+        // user-mode path reaches `restore`, which releases the whole depth.
+        "call   {bkl_enter}",
+
         // Call the registered C handler.
         "lea    rax, [rip + {handler}]",
         "mov    rax, [rax]",
@@ -2059,6 +2087,8 @@ pub unsafe extern "C" fn mouse_isr_entry() {
         "jmp    2b",
 
         "1:",
+        // Kernel-mode return: drop the recursion this ISR took.
+        "call   {bkl_exit}",
         "pop    r15",
         "pop    r14",
         "pop    r13",
@@ -2082,6 +2112,8 @@ pub unsafe extern "C" fn mouse_isr_entry() {
         "ret",
 
         handler = sym MOUSE_ISR_HANDLER,
+        bkl_enter = sym crate::hal::bkl_enter,
+        bkl_exit = sym crate::hal::bkl_exit,
     )
 }
 

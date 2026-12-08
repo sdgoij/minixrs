@@ -529,6 +529,35 @@ const INTID_SPI_UART: u32 = 33;
 /// IAR's spurious marker: no active interrupt to end.
 const INTID_SPURIOUS: u32 = 1023;
 
+/// Leave the BKL once, or release the whole depth when the frame resumes to
+/// EL0.
+///
+/// A handler entered from EL1 (the kernel idle loop) can swap a user process
+/// into the frame; that eret goes straight to EL0 with no kernel frame left to
+/// run the matching `bkl_exit`, so releasing only one level would keep every
+/// other CPU out of the kernel forever. SPSR_EL1's M[3:0] is 0 for EL0t and 4
+/// or 5 for EL1h, so a non-zero low nibble means the interrupted context is the
+/// kernel and the ordinary one-level exit is correct.
+///
+/// # Safety
+///
+/// Called after the handler body, with one BKL level taken by `bkl_enter` on
+/// this CPU and interrupts still masked.
+unsafe fn bkl_leave_for_frame(frame: *mut u8) {
+    // SAFETY: every vector stores SPSR_EL1 at frame[264..272)
+    // (`stp x0, x1, [sp, #256]` with spsr_el1 at +264), so this reads the saved
+    // resume mode.
+    let spsr = u64::from_le_bytes(unsafe { *(frame.add(264) as *const [u8; 8]) });
+    // SAFETY: the caller's `bkl_enter` took one level with interrupts masked.
+    unsafe {
+        if spsr & 0xF == 0 {
+            crate::hal::bkl_release_all();
+        } else {
+            crate::hal::bkl_exit();
+        }
+    }
+}
+
 /// C-level IRQ handler called from assembly.
 ///
 /// Reads `GICC_IAR` to learn which interrupt fired, dispatches it, then writes
@@ -540,6 +569,16 @@ const INTID_SPURIOUS: u32 = 1023;
 /// Called from the assembly IRQ entry with the frame pointer in x0.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn el1_irq_handler_c(frame: *mut u8) {
+    // Interrupts are masked on entry (DAIF.I), so this can take the BKL without
+    // a same-CPU IRQ spinning on a ticket it already owns. The release checks
+    // the frame's resume mode: an IRQ taken in the idle loop that switches to a
+    // user process must drop the whole depth before the eret to EL0.
+    unsafe { crate::hal::bkl_enter() };
+    unsafe { el1_irq_handler_body(frame) };
+    unsafe { bkl_leave_for_frame(frame) };
+}
+
+unsafe fn el1_irq_handler_body(frame: *mut u8) {
     let intid = crate::gic::iar();
 
     match intid {
@@ -778,6 +817,15 @@ el0_sync_return:
 /// Called from assembly with frame pointer in x0.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn el0_svc_handler(frame: *mut u8) {
+    // Interrupts are masked on entry (DAIF.I). The post-syscall hook switches by
+    // copying the next process's p_reg into the frame and returning; if that
+    // frame resumes to EL0 the whole depth must go, not one level.
+    unsafe { crate::hal::bkl_enter() };
+    unsafe { el0_svc_handler_body(frame) };
+    unsafe { bkl_leave_for_frame(frame) };
+}
+
+unsafe fn el0_svc_handler_body(frame: *mut u8) {
     let frame_slice = unsafe { core::slice::from_raw_parts_mut(frame, 288) };
     let frame_arr: &mut [u8; 288] = frame_slice.try_into().unwrap();
 
@@ -833,7 +881,17 @@ unsafe extern "C" fn el0_svc_handler(frame: *mut u8) {
 ///
 /// Called from assembly with frame pointer in x0.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn el0_pf_handler(_frame: *mut u8) {
+unsafe extern "C" fn el0_pf_handler(frame: *mut u8) {
+    // Interrupts are masked on entry (DAIF.I). A handled fault returns after the
+    // post-syscall hook swaps the next process into the frame; an unhandled one
+    // halts the CPU, where the release no longer matters. A user-mode resume
+    // drops the whole depth.
+    unsafe { crate::hal::bkl_enter() };
+    unsafe { el0_pf_handler_body(frame) };
+    unsafe { bkl_leave_for_frame(frame) };
+}
+
+unsafe fn el0_pf_handler_body(_frame: *mut u8) {
     let far: u64;
     let esr: u64;
     unsafe {
