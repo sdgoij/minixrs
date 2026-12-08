@@ -77,6 +77,15 @@ pub static HT_PER_CORE: AtomicU32 = AtomicU32::new(1);
 /// the scheduler increment will replace it with real work.
 static IPI_ALIVE: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
 
+/// Total schedule IPIs any CPU has taken.
+///
+/// riscv64 S-mode cannot read `mhartid`, so an AP has no per-CPU identity in
+/// this milestone; `IPI_ALIVE` would credit every ack to logical CPU 0. This
+/// global counter proves an AP reached its trap handler without attributing the
+/// ack to a particular hart. It is replaced by the per-CPU slot once the AP has
+/// a scheduler-visible identity (M5).
+static IPI_ALIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
+
 // Sched IPI data (per-target-CPU, synchronised via BKL)
 
 /// Per-CPU sched-IPI payload.
@@ -265,6 +274,20 @@ pub fn smp_ipi_alive_count(cpu: u32) -> u32 {
         .get(cpu as usize)
         .map(|slot| slot.load(Ordering::Relaxed))
         .unwrap_or(0)
+}
+
+/// Record that some CPU took a schedule IPI, without naming which one.
+///
+/// This is the handler body for an arch whose AP cannot report a per-CPU
+/// identity yet (riscv64 S-mode, which cannot read `mhartid`): the BSP proves
+/// delivery by watching the total rise, not a per-CPU slot.
+pub fn smp_ipi_alive_global() {
+    IPI_ALIVE_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many schedule IPIs any CPU has taken in total.
+pub fn smp_ipi_alive_global_count() -> u32 {
+    IPI_ALIVE_TOTAL.load(Ordering::Relaxed)
 }
 
 // SMP initialisation
@@ -755,6 +778,15 @@ mod tests {
     fn test_smp_ipi_alive_count_out_of_range_is_zero() {
         assert_eq!(smp_ipi_alive_count(CONFIG_MAX_CPUS as u32), 0);
         assert_eq!(smp_ipi_alive_count(u32::MAX), 0);
+    }
+
+    #[test]
+    fn test_smp_ipi_alive_global_increments() {
+        // The global counter is never reset and tests share it, so assert the
+        // delta rather than an absolute value.
+        let before = smp_ipi_alive_global_count();
+        smp_ipi_alive_global();
+        assert_eq!(smp_ipi_alive_global_count(), before.wrapping_add(1));
     }
 
     /// Restore the SMP globals the module's tests share and run single-threaded

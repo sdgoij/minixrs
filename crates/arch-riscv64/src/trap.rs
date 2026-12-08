@@ -86,6 +86,20 @@ impl PfHandlerCell {
     }
 }
 
+/// Function pointer type for the supervisor software-interrupt (SBI IPI) handler.
+pub type SwIntrFn = unsafe extern "C" fn();
+
+struct SwIntrCell(UnsafeCell<Option<SwIntrFn>>);
+unsafe impl Sync for SwIntrCell {}
+impl SwIntrCell {
+    const fn new(val: Option<SwIntrFn>) -> Self {
+        Self(UnsafeCell::new(val))
+    }
+    fn get(&self) -> *mut Option<SwIntrFn> {
+        self.0.get()
+    }
+}
+
 /// Registered syscall handler (set by kernel at init).
 #[used]
 static SYSCALL_HANDLER: SyscallHandlerCell = SyscallHandlerCell::new(None);
@@ -109,6 +123,11 @@ static TIMER_CALLBACK: TimerCallbackCell = TimerCallbackCell::new(None);
 /// Returns 0 if handled (process blocked, VM notified), -1 if fatal.
 #[used]
 static PF_HANDLER: PfHandlerCell = PfHandlerCell::new(None);
+
+/// Registered supervisor software-interrupt (SBI IPI) handler (set at init).
+/// Called on `scause == 1` after `sip.SSIP` is cleared.
+#[used]
+static SW_INTR_HANDLER: SwIntrCell = SwIntrCell::new(None);
 
 /// Register the basic syscall dispatch function.
 ///
@@ -165,6 +184,17 @@ pub unsafe fn register_page_fault_handler(handler: unsafe fn(u64, u32) -> i32) {
     }
 }
 
+/// Register the supervisor software-interrupt (schedule IPI) handler.
+///
+/// # Safety
+///
+/// Must be called once during kernel init, before any interrupt can arrive.
+pub unsafe fn set_sw_intr_handler(handler: SwIntrFn) {
+    unsafe {
+        core::ptr::write(SW_INTR_HANDLER.get(), Some(handler));
+    }
+}
+
 /// One byte to the M-mode console (`sbi_legacy_console_putchar`): the only
 /// output that works without page tables, a UART driver or a runnable process.
 unsafe fn sbi_putc(c: u8) {
@@ -216,6 +246,19 @@ pub unsafe extern "C" fn trap_handler(frame: &mut [u8; 296]) {
 
     if is_interrupt(scause_val) {
         match code {
+            cause::SUP_SW_INTR => {
+                // An SBI IPI pends as `sip.SSIP` (bit 1); clear it before
+                // running the handler so a later `wfi` cannot spin on a stale
+                // bit. The trap prologue/epilogue already saves and restores
+                // every register, and the timer/UART work stays off this path:
+                // a software interrupt is a wakeup, not a clock edge.
+                unsafe {
+                    core::arch::asm!("csrc sip, 2", options(nomem, nostack));
+                    if let Some(cb) = *SW_INTR_HANDLER.get() {
+                        cb();
+                    }
+                }
+            }
             cause::SUP_TIMER_INTR => {
                 unsafe {
                     crate::clint::handle_timer_interrupt();

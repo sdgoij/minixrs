@@ -1,10 +1,10 @@
 # smp_workplan.md: implementation tracker for `.notes/smp.md`
 
-Status: **M5 in progress.** M0 to M4 are committed. The first M5 slice, the
-x86 schedule-IPI handshake that must precede process placement, is implemented
-and gated; SCHED `pick_cpu` and per-CPU placement follow. The design is in
-`.notes/smp.md`. This file is the supervisor's tracker: chunk IDs, file
-ownership, dependencies, acceptance, and the progress log. An agent owns a
+Status: **M5 in progress.** M0 to M4 are committed. The schedule-IPI
+handshake that must precede process placement is implemented and gated on
+x86, aarch64 and riscv64; SCHED `pick_cpu` and per-CPU placement follow. The
+design is in `.notes/smp.md`. This file is the supervisor's tracker: chunk IDs,
+file ownership, dependencies, acceptance, and the progress log. An agent owns a
 chunk's write scope; the supervisor runs the workspace gate after each wave.
 
 ## Rules for every chunk
@@ -60,6 +60,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
 | SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
+| SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
@@ -317,6 +318,27 @@ scratch register that would clobber a syscall argument.
   `SMP: ipi 1/1 CPUs acked` and `ALL TESTS PASSED`; `gate smp`, `gate boot` and
   `gate qemu --arch x86` still pass; workspace tests all ok (kernel 438, arch
   335, xtask 222), workspace clippy clean, `just check` green.
+- 2026-12-08: M5 second slice, the riscv64 schedule-IPI handshake.
+  `arch-riscv64/src/trap.rs` gained a `SwIntrFn` handler cell with
+  `set_sw_intr_handler` and a `scause == 1` (`SUP_SW_INTR`) arm that clears
+  `sip.SSIP` and runs the handler; the timer and UART drains stay off that
+  path. `kernel/src/smp.rs` gained a global `IPI_ALIVE_TOTAL` with
+  `smp_ipi_alive_global`/`smp_ipi_alive_global_count` and a host test for the
+  increment, because S-mode cannot read `mhartid` and the per-CPU `IPI_ALIVE`
+  slot would credit every ack to logical CPU 0. `kernel-boot/src/riscv64.rs`
+  registers `riscv_sw_intr_handler`, has `ap_main` enable `sie.SSIE` and
+  `sstatus.SIE` and idle in `wfi`, and after the `CPUs online` line sends
+  `sbi::send_ipi(1, hart)` to every online AP and polls the global counter to
+  the number sent with a 200M-iteration bound, printing
+  `SMP: ipi {acked}/{started} CPUs acked`. The `smp-ipi` gate now runs on
+  `x86`, `aarch64` and `riscv64`, and `ARCH_GATES` gained
+  `("smp-ipi", "riscv64")` after the `smp` entry. Validation: `gate smp-ipi
+  --arch riscv64` prints `smp-ipi: an AP acknowledged a schedule IPI
+  (riscv64)` and the log shows `SMP: 2/2 CPUs online`, `SMP: ipi 1/1 CPUs
+  acked` and `ALL TESTS PASSED`; `gate smp`/`boot`/`qemu`/`fileread --arch
+  riscv64` and `gate smp-ipi --arch x86`/`--arch aarch64` still pass;
+  workspace tests all ok (kernel 439, xtask 222), workspace clippy clean,
+  `cargo test -p xtask` and `just check` green.
 
 ## SMP-014 design note
 
@@ -407,3 +429,29 @@ online AP after the online line and prints `SMP: ipi {acked}/{started} CPUs
 acked`, with the same bounded poll the x86 path uses. The `smp-ipi` gate now
 runs on `x86` and `aarch64`, and `ARCH_GATES` gained `("smp-ipi", "aarch64")`
 after the `smp` entry.
+
+## SMP-020 riscv64 design note
+
+The riscv schedule-IPI path needs no per-CPU identity to prove delivery. S-mode
+cannot read `mhartid`, so `cpulocals::current_cpu_index()` returns 0 on an AP
+and the existing per-CPU `IPI_ALIVE` slot would route every ack to logical CPU
+0. The trap handler therefore credits a single global `IPI_ALIVE_TOTAL`, and
+the BSP polls it to the number of IPIs it successfully sent. That proves the
+SBI software interrupt reaches the AP's trap vector and runs the registered
+handler; it does not say which hart answered, and it does not need to, because
+the scheduler that would care is M5's per-CPU identity work. The per-CPU
+`smp_ipi_alive`/`smp_ipi_alive_count` stay for x86 and aarch64, where
+`current_cpu_index` is real.
+
+The AP enables `sie.SSIE` and `sstatus.SIE` after `ap_mark_ready`, so a
+`sip.SSIP` latched before the write still delivers once SIE flips, then idles
+in `wfi`. It arms no timer (`clint::init_timer` is BSP-only) and its PLIC
+context is not enabled, so the SBI software interrupt is its only wakeup. The
+trap prologue leaves an S-mode trap at SIE=0 and restores the interrupted
+`sstatus` on `sret`, whose `SPIE` is then copied to `SIE`, so repeated IPIs
+keep being taken.
+
+`send_ipi(1, hart)` uses `hart_mask` bit 0 with `hart_mask_base = hart`: SBI
+forms the target set as `base + bit index`, so this names exactly one hart. The
+bounded poll reuses the x86 200M-iteration budget; a hart that never acks fails
+the gate on the count rather than hanging the boot.

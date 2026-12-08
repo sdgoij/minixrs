@@ -121,13 +121,25 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
 
     kernel::smp::ap_mark_ready(logical as u32);
 
-    // No process is assigned to this hart and neither `sie` nor
-    // `sstatus.SIE` is set, so nothing can wake it until M5 runs the scheduler
-    // here. Halting keeps a stray interrupt from being taken on an AP with no
-    // handler.
+    // Enable the supervisor software interrupt (`sie.SSIE`) and global
+    // interrupts (`sstatus.SIE`) so the BSP's SBI IPI reaches the trap handler.
+    // The AP has no timer (`clint::init_timer` is BSP-only) and its PLIC context
+    // is not enabled, so the SBI software interrupt is its only wakeup. The IPI
+    // is latched in `sip.SSIP`, so one that arrives just before this still
+    // delivers once SIE flips.
+    // SAFETY: ring-S CSR writes for this hart, whose trap vector is installed
+    // above; enabling interrupts only lets the registered IPI handler run.
+    unsafe {
+        core::arch::asm!("csrs sie, 2", options(nomem, nostack)); // SSIE
+        core::arch::asm!("csrs sstatus, 2", options(nomem, nostack)); // SIE
+    }
+
+    // No process is assigned to this hart, so idling is all it can do. `wfi`
+    // returns on the SBI software interrupt and the trap handler credits it;
+    // nothing else is armed here.
     loop {
-        // SAFETY: `wfi` waits for an interrupt; with SIE clear it resumes only
-        // for a debugger or an M-mode-injected interrupt.
+        // SAFETY: `wfi` waits for an enabled interrupt; with SIE set it resumes
+        // on the SBI software interrupt and re-enters the handler.
         unsafe {
             core::arch::asm!("wfi", options(nomem, nostack));
         }
@@ -205,6 +217,30 @@ fn start_aps(ncpus: u32, hw_ids: &[u64]) -> u32 {
     }
 
     online
+}
+
+/// Poll the global schedule-IPI acknowledgement counter until at least
+/// `expected` IPIs have been taken, or the spin budget runs out.
+///
+/// The counter is global because S-mode cannot read `mhartid`, so this chunk
+/// proves an AP reaches its trap handler without attributing the ack to a
+/// particular hart; a per-CPU counter arrives with the per-CPU identity in M5.
+/// Returns the number acknowledged, capped at `expected` so a stray IPI cannot
+/// inflate the count the caller prints.
+#[cfg(not(feature = "integration-tests"))]
+fn wait_ipi_global(expected: u32) -> u32 {
+    // The same bound the x86 schedule-IPI poll uses: long enough for an AP still
+    // in its bring-up tail, short enough that a dead AP fails quickly.
+    const SPIN_LIMIT: u32 = 200_000_000;
+    let mut spins = 0u32;
+    while spins < SPIN_LIMIT {
+        if kernel::smp::smp_ipi_alive_global_count() >= expected {
+            return expected;
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    }
+    kernel::smp::smp_ipi_alive_global_count().min(expected)
 }
 
 /// RISC-V64 kernel main entry.
@@ -750,6 +786,14 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
         }
         arch_riscv64::trap::register_page_fault_handler(riscv_pf_handler);
     }
+    // Register the supervisor software-interrupt handler. An SBI IPI sent by the
+    // BSP runs this on the target hart, which credits the global ack counter.
+    unsafe {
+        unsafe extern "C" fn riscv_sw_intr_handler() {
+            kernel::smp::smp_ipi_alive_global();
+        }
+        arch_riscv64::trap::set_sw_intr_handler(riscv_sw_intr_handler);
+    }
 
     #[cfg(feature = "integration-tests")]
     {
@@ -919,6 +963,39 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
             if online != ncpus {
                 serial_write("SMP: WARNING: not all CPUs came online; continuing on the BSP\n");
             }
+
+            // Send one schedule IPI to every AP that came online and wait for
+            // the acknowledgements. S-mode cannot read `mhartid`, so the AP has
+            // no per-CPU identity yet; a single global counter proves delivery,
+            // not which hart answered. `hart_mask` bit 0 with
+            // `hart_mask_base = hart` targets exactly that hart: SBI forms the
+            // target set as `base + bit index`.
+            let started = online.saturating_sub(1);
+            let mut sent = 0u32;
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                let Some(&hart) = hw_ids.get(cpu as usize) else {
+                    continue;
+                };
+                match arch_riscv64::sbi::send_ipi(1, hart) {
+                    Ok(()) => sent += 1,
+                    Err(err) => {
+                        serial_write("SMP: ipi to hart ");
+                        serial_write_u64_dec(hart);
+                        serial_write(" failed (SBI ");
+                        serial_write_u64_dec(err);
+                        serial_write("); skipping\n");
+                    }
+                }
+            }
+            let acked = wait_ipi_global(sent);
+            serial_write("SMP: ipi ");
+            serial_write_u64_dec(acked as u64);
+            serial_write("/");
+            serial_write_u64_dec(started as u64);
+            serial_write(" CPUs acked\n");
         }
 
         let boot_cfg = kernel_boot::boot_init::BootProcessConfig {

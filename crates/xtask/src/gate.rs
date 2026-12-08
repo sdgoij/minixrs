@@ -35,7 +35,7 @@ const QMP: &str = "tcp:127.0.0.1:4447,server=on,wait=off";
 const ALL: &[&str] = &["x86", "riscv64", "aarch64"];
 const X86_ONLY: &[&str] = &["x86"];
 const X86_RISCV: &[&str] = &["x86", "riscv64"];
-const X86_AARCH64: &[&str] = &["x86", "aarch64"];
+const X86_AARCH64_RISCV: &[&str] = &["x86", "aarch64", "riscv64"];
 
 /// The shared userspace scenario. One file, read by this driver, the image boot
 /// on every arch, and the wasm harness.
@@ -1226,7 +1226,7 @@ fn table() -> Vec<Gate> {
         g_cpus(
             2,
             "smp-ipi",
-            X86_AARCH64,
+            X86_AARCH64_RISCV,
             Seconds::Fixed(120),
             EMBEDDED_256,
             Action::Suite {
@@ -1341,6 +1341,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("qemu", "riscv64"),
     ("boot", "riscv64"),
     ("smp", "riscv64"),
+    ("smp-ipi", "riscv64"),
     ("fork", "riscv64"),
     ("waitid", "riscv64"),
     ("writeback", "riscv64"),
@@ -2319,8 +2320,8 @@ mod tests {
     fn the_smp_ipi_gate_asks_qemu_for_two_cpus() {
         let gate = find("smp-ipi").expect("the smp-ipi gate exists");
         assert_eq!(gate.cpus, 2);
-        assert_eq!(gate.arches, X86_AARCH64);
-        for name in ["x86", "aarch64"] {
+        assert_eq!(gate.arches, X86_AARCH64_RISCV);
+        for name in ["x86", "aarch64", "riscv64"] {
             let arch = arch::resolve(name).unwrap();
             let words = command_words(&suite_command(
                 Path::new("root"),
