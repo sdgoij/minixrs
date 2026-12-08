@@ -455,3 +455,37 @@ keep being taken.
 forms the target set as `base + bit index`, so this names exactly one hart. The
 bounded poll reuses the x86 200M-iteration budget; a hart that never acks fails
 the gate on the count rather than hanging the boot.
+
+## M5 remaining: BKL, idle procs, placement
+
+The IPI foundation is done on all three arches, but the APs still only acknowledge
+a schedule IPI; no user process runs on them yet. The gating facts measured on
+this tree:
+
+- The Big Kernel Lock is **inert**. `crates/arch-x86-64/src/spinlock.rs` sets
+  `CONFIG_SMP = false` and `CONFIG_MAX_CPUS = 1`, so `SPINLOCKS_ACTIVE` is false
+  and every `bkl_lock`/`bkl_unlock` compiles to nothing. Turning it on makes the
+  ticket lock real, which is only safe once the BKL is acquired on every kernel
+  entry and released on every return, or an unbalanced `unlock` underflows.
+- The per-CPU `idle_proc` buffer and `cpu_is_idle` exist in `cpulocals`, but
+  `sched::is_idle_proc` is used only by a test; no idle loop or switch to the
+  idle proc is wired, and the APs idle in `hlt`/`wfe` rather than running it.
+- Every process still has `p_cpu == 0`; nothing places work on an AP.
+
+The next chunk (SMP-008 plus idle procs and placement) therefore has to:
+1. Activate the ticket lock and give it a recursive, per-CPU depth (the timer
+   ISR can be taken while the BKL is held), placing acquire on `syscall_entry`,
+   the timer ISR, the page-fault and GPF entries, the serial ISR and the new IPI
+   entries, and release on every path back to user, including `restore`'s user
+   resume but not its kernel resume.
+2. Bring each CPU's `idle_proc` up with a kernel-resume `p_reg` and run it from
+   the AP idle loop, so an AP that has no runnable process can be switched away
+   from and back to.
+3. Add a placement policy: when a CPU has more than one runnable process and
+   another CPU is idle, move one (`p_cpu`, dequeue/enqueue) and IPI the target.
+4. Add cross-CPU wakeups for IPC and timer events, so a process bound to CPU 1
+   is rescheduled when CPU 0 sends it a message.
+
+This is a deadlock-prone, multi-entry-point change; it gets its own gate (two
+CPU-bound user processes each advancing a shared counter) and should land as a
+single focused chunk, not folded into the IPI work above.
