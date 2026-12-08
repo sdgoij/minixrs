@@ -64,6 +64,13 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
+| SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | queued |
+| SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | queued |
+| SMP-026a | M5 | riscv64 per-hart kernel stack and logical id (no BKL yet) | `crates/arch-riscv64/src/trap_asm.rs`, `crates/arch-riscv64/src/cpulocals.rs`, `crates/arch-riscv64/src/hal.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-020b | queued |
+| SMP-026b | M5 | riscv64 recursive per-CPU BKL on the new identity | `crates/arch-riscv64/src/hal.rs`, `crates/arch-riscv64/src/trap.rs`, `crates/kernel-boot/src/riscv64.rs` | SMP-026a | queued |
+| SMP-027 | M5 | Per-CPU idle procs and the AP schedule loop | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, arch cpulocals, boot AP loops | SMP-024, SMP-025 | queued |
+| SMP-028 | M5 | Placement policy, cross-CPU wakeups, real `smp_schedule`/`smp_ipi_*` | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, arch HAL IPI send, `crates/servers/src/sched.rs` | SMP-027 | queued |
+| SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/`, boot tests | SMP-028 | queued |
 
 ## Wave 1 acceptance
 
@@ -489,3 +496,60 @@ The next chunk (SMP-008 plus idle procs and placement) therefore has to:
 This is a deadlock-prone, multi-entry-point change; it gets its own gate (two
 CPU-bound user processes each advancing a shared counter) and should land as a
 single focused chunk, not folded into the IPI work above.
+
+## M5d design note: the recursive BKL
+
+The BKL is a real ticket lock (`arch-common::spinlock::Spinlock`, always real)
+wrapped in a per-CPU recursion depth, so an interrupt taken while this CPU
+already holds the lock does not deadlock against itself:
+
+```rust
+// one per CPU, in the arch's per-CPU storage
+bkl_depth: AtomicU32
+
+pub unsafe fn bkl_enter() {      // caller has interrupts off
+    let d = depth();
+    if d == 0 { lock(); }
+    set_depth(d + 1);
+}
+pub unsafe fn bkl_exit() {
+    let d = depth();
+    debug_assert!(d > 0);
+    let d = d - 1;
+    set_depth(d);
+    if d == 0 { unlock(); }
+}
+// used only by x86 `restore`, which abandons the kernel stack without
+// unwinding: drop the whole depth and unlock once
+pub unsafe fn bkl_release_all() {
+    if depth() != 0 { set_depth(0); unlock(); }
+}
+```
+
+The lock must be taken with interrupts already off, or a same-CPU IRQ could spin
+for a ticket the interrupted acquire has not yet been granted. Every kernel
+entry already arrives with interrupts off (x86 interrupt gate / `SFMASK`,
+aarch64 masked `DAIF`), so `bkl_enter` is the first call in the C handler.
+
+Placement, per entry point:
+
+- x86 `syscall_handler_c`: enter at the top, exit before the returning
+  `syscall_entry` epilogue. The switch path calls `restore`, which does
+  `bkl_release_all` instead.
+- x86 `timer_isr_entry`/`serial_isr_entry` (naked asm): `call bkl_enter` after the
+  GPR pushes and before the C callback; on the kernel-mode return call
+  `bkl_exit` at label `1:` before popping; the user-mode path reaches `restore`.
+- x86 `sched_ipi_entry` handler (`sched_ipi_c_handler`, which always returns):
+  enter/exit inside the Rust function.
+- x86 page-fault and #GP C handlers: same enter/exit as the syscall handler; the
+  switch path reaches `restore`.
+- aarch64 `el1_irq_handler_c`, `el0_svc_handler`, `el0_pf_handler`: enter at the
+  top, exit before return. A switch copies the next `p_reg` into the frame and
+  still returns, so the tail of each handler is a single release point.
+- riscv `trap_handler`: enter after the frame is saved, exit before `sret`; the
+  switch writes the frame and returns.
+
+`arch-sim`/`arch-wasm32` stay a no-op (`MAX_CPUS == 1`). riscv keeps the no-op
+until SMP-026a gives it a per-hart kernel stack and logical id: its trap entry
+uses a single `__boot_stack_top` and `current_cpu_index()` returns 0, so a
+per-CPU depth would be shared between harts.
