@@ -245,6 +245,7 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
     loop {
         match unsafe { kernel::sched::pick_next_or_steal() } {
             Some(next) => {
+                crate::serial_write("SMP: AP user entry\r\n");
                 unsafe {
                     arch_aarch64::cpulocals::set_current_proc(next as u64);
                     kernel::fpu::restore(next);

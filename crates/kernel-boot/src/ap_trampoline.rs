@@ -100,6 +100,7 @@ extern "C" fn ap_main(cpu: u64) -> ! {
             let me = kernel::smp::cpu_id();
             match kernel::sched::pick_next_or_steal() {
                 Some(next) => {
+                    crate::serial_write("SMP: AP user entry\r\n");
                     arch_x86_64::cpulocals::set_cpulocal_proc_ptr(
                         next as *mut core::ffi::c_void,
                     );

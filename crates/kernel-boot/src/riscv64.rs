@@ -155,6 +155,7 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
     loop {
         match unsafe { kernel::sched::pick_next_or_steal() } {
             Some(next) => unsafe {
+                crate::serial_write("SMP: AP user entry\r\n");
                 arch_riscv64::cpulocals::set_current_proc(next as u64);
                 kernel::fpu::restore(next);
                 arch_riscv64::switch::switch_to_user(next as *const u8)

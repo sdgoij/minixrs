@@ -1241,7 +1241,10 @@ fn table() -> Vec<Gate> {
             ALL,
             Seconds::Fixed(120),
             EMBEDDED_256,
-            smoke("tools/smoke/smp-exec.tsv"),
+            smoke_markers(
+                "tools/smoke/smp-exec.tsv",
+                &["SMP: AP user entry"],
+            ),
             "smp-exec: two CPU-bound children advanced a shared counter under -smp 2 ({arch})",
         ),
     ];

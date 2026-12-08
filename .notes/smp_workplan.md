@@ -466,6 +466,12 @@ releases the BKL and masks SIE across the `satp`/`sret` window, and its AP loop,
 boot jump and all-blocked path follow the same shape. A trace on riscv64 also
 showed an AP running `ep=32790` before the shared counter reached its value.
 
+The AP proof is now permanent: each arch's AP loop prints `SMP: AP user entry`
+once, immediately before it enters its first user process, and the `smp-exec`
+gate requires that marker alongside the counter line. If placement or the AP
+user-entry path regresses, the marker disappears and the gate fails even though
+two processes can still run on the BSP.
+
 ## SMP-014 design note
 
 The AP trampoline is assembled by `kernel-boot/build.rs` (not
