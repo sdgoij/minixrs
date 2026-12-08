@@ -514,6 +514,87 @@ pub unsafe extern "C" fn sched_ipi_entry() {
     )
 }
 
+/// Registered TLB-shootdown handler, called by [`tlb_ipi_entry`].
+#[used]
+static TLB_IPI_HANDLER: SchedIpiCell = SchedIpiCell::new(None);
+
+/// Register the function to call when a TLB-shootdown IPI arrives.
+///
+/// # Safety
+///
+/// Must be called before the local APIC can deliver `IPI_VECTOR_TLB`, and the
+/// handler must be safe to run on any CPU in interrupt context. It must flush
+/// the local TLB, credit the acknowledgement and EOI the LAPIC, but it must not
+/// take the BKL: the sender may hold that lock while it waits for the ack.
+pub unsafe fn set_tlb_ipi_handler(handler: SchedIpiFn) {
+    unsafe {
+        core::ptr::write(TLB_IPI_HANDLER.get(), Some(handler));
+    }
+}
+
+/// TLB-shootdown entry point, installed at `IPI_VECTOR_TLB` (0xF3).
+///
+/// Mirrors [`sched_ipi_entry`]: the conditional `swapgs` makes the handler read
+/// the interrupted CPU's per-CPU record whether the IPI arrived in user or
+/// kernel mode, and only the caller-saved registers are pushed because the
+/// registered handler is ABI-bound to preserve the rest. The handler runs with
+/// interrupts off and returns here; it does not take the BKL.
+///
+/// # Safety
+///
+/// Must be installed in the IDT at `IPI_VECTOR_TLB` with DPL 0.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+#[cfg(target_os = "minix")]
+pub unsafe extern "C" fn tlb_ipi_entry() {
+    core::arch::naked_asm!(
+        // Conditional swapgs: an IPI taken from user mode still has the user GS
+        // base, so swap to the kernel GS before the handler reads per-CPU state;
+        // taken in kernel mode GS already points at this CPU's record.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     3f",
+        "swapgs",
+        "3:",
+        // Save the caller-saved registers the handler may clobber.
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+
+        // Call the registered handler if one is installed.
+        "lea    rax, [rip + {handler}]",
+        "mov    rax, [rax]",
+        "test   rax, rax",
+        "jz     4f",
+        "call   rax",
+        "4:",
+
+        // Restore the caller-saved registers in reverse order.
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+
+        // Matching conditional swapgs before returning.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     5f",
+        "swapgs",
+        "5:",
+        "iretq",
+        handler = sym TLB_IPI_HANDLER,
+    )
+}
+
 /// Detect APIC mode and perform full initialization.
 ///
 /// Reads the IA32_APIC_BASE MSR, determines xAPIC vs x2APIC vs PIC-only

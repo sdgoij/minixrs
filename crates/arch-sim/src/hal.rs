@@ -94,6 +94,16 @@ pub fn current_cpu_id() -> u32 {
 /// Trivially safe; kept `unsafe` to match the arch HAL contract.
 pub unsafe fn arch_send_smp_schedule_ipi(_addr: u32) {}
 
+/// TLB-shootdown IPI send is a no-op on the simulator.
+///
+/// There is a single CPU and no remote TLB to invalidate. The signature matches
+/// x86_64 so `kernel::hal` stays cfg-free.
+///
+/// # Safety
+///
+/// Trivially safe; kept `unsafe` to match the arch HAL contract.
+pub unsafe fn arch_send_tlb_ipi(_addr: u32) {}
+
 /// # Safety
 ///
 /// `proc` must stay valid for as long as the kernel keeps it current.
@@ -221,6 +231,21 @@ pub fn irq_save() -> bool {
 
 pub fn irq_restore(_enabled: bool) {}
 
+/// There is no interrupt flag to set on the simulator; this is a no-op so the
+/// generic TLB-shootdown wait compiles and runs unchanged.
+///
+/// # Safety
+///
+/// No preconditions.
+pub unsafe fn arch_enable_irqs() {}
+
+/// No-op partner of [`arch_enable_irqs`].
+///
+/// # Safety
+///
+/// No preconditions.
+pub unsafe fn arch_disable_irqs() {}
+
 /// Idling advances the clock so a kernel idle loop makes progress instead of
 /// spinning forever; there is no timer interrupt to wake it.
 pub fn cpu_idle() {
@@ -330,6 +355,22 @@ pub unsafe fn bkl_lock() {}
 ///
 /// No preconditions; the simulator is single-threaded.
 pub unsafe fn bkl_unlock() {}
+
+/// # Safety
+///
+/// No preconditions; the simulator is single-threaded, so entering the BKL is a
+/// no-op and its recursion depth is not tracked.
+pub unsafe fn bkl_enter() {}
+
+/// # Safety
+///
+/// No preconditions.
+pub unsafe fn bkl_exit() {}
+
+/// # Safety
+///
+/// No preconditions; there is no held lock to release.
+pub unsafe fn bkl_release_all() {}
 
 /// # Safety
 ///

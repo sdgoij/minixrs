@@ -300,6 +300,49 @@ pub unsafe fn map_page(cr3: u64, va: u64, pa: u64, flags: u64) -> Result<(), Pag
     }
 }
 
+/// Flush other ready CPUs' TLBs after a local mapping change.
+///
+/// x86_64 rings a TLB IPI per ready CPU and waits for each acknowledgement.
+/// aarch64's `tlbi ...is` is already broadcast to the inner-shareable domain
+/// by the local flush, and riscv64 has no remote shootdown yet, so both compile
+/// to nothing here. A uniprocessor boot, or a target that never came online, is
+/// skipped.
+///
+/// # Safety
+///
+/// Must be called with the BKL held at recursion depth one and interrupts
+/// disabled; the x86 path drops and reacquires the BKL around its wait.
+#[cfg(all(target_os = "minix", target_arch = "x86_64"))]
+unsafe fn shoot_down_other_cpus() {
+    let ncpus = crate::smp::NCPUS
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .min(crate::smp::CONFIG_MAX_CPUS as u32);
+    if ncpus <= 1 {
+        return;
+    }
+    // SAFETY: `cpu_id` reads this CPU's per-CPU logical id.
+    let mycpu = unsafe { crate::smp::cpu_id() };
+    let mut mask = 0u32;
+    for cpu in 0..ncpus {
+        if cpu != mycpu && crate::smp::cpu_is_ready(cpu) {
+            mask |= 1u32 << cpu;
+        }
+    }
+    if mask != 0 {
+        // SAFETY: the caller holds the BKL at depth one.
+        unsafe { crate::smp::smp_tlb_shootdown(mask) };
+    }
+}
+
+/// This arch has no remote TLB shootdown here.
+///
+/// # Safety
+///
+/// No preconditions; the local flush already covers the arch's coherence
+/// model (aarch64 broadcast) or remote SMP is not wired yet (riscv64).
+#[cfg(not(all(target_os = "minix", target_arch = "x86_64")))]
+unsafe fn shoot_down_other_cpus() {}
+
 /// Unmap a single 4KB page. Returns the old PTE value.
 ///
 /// # Safety
@@ -313,6 +356,9 @@ pub unsafe fn unmap_page(cr3: u64, va: u64) -> Result<u64, PageTableError> {
         }
         write_pte(result.pte_virt, 0);
         crate::hal::tlb_flush_page(va);
+        // The local flush only covers this CPU; a page another CPU may still
+        // have cached must be invalidated there before the frame is reused.
+        shoot_down_other_cpus();
         Ok(result.pte_value)
     }
 }

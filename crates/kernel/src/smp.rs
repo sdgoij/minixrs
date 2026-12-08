@@ -95,6 +95,15 @@ static IPI_ALIVE: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; C
 /// a scheduler-visible identity (M5).
 static IPI_ALIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
 
+/// Per-CPU TLB-shootdown acknowledgement counts, indexed by logical CPU id.
+///
+/// A remote shootdown records each target's count before ringing its TLB
+/// vector and waits for the slot to advance. The target's IPI handler only
+/// bumps this counter, flushes its local TLB and EOIs the LAPIC, so it never
+/// takes the BKL: the sender may hold that lock until it has released it for
+/// the wait, and a handler that blocked on it would stall the wait.
+static TLB_ACK: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
+
 // Sched IPI data (per-target-CPU, synchronised via BKL)
 
 /// Per-CPU sched-IPI payload.
@@ -319,6 +328,106 @@ pub fn smp_ipi_alive_global() {
 /// How many schedule IPIs any CPU has taken in total.
 pub fn smp_ipi_alive_global_count() -> u32 {
     IPI_ALIVE_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Record a TLB-shootdown acknowledgement for logical CPU `cpu`.
+///
+/// This is the body the arch registers for the TLB vector. It runs on the
+/// target CPU with interrupts disabled and must not take the BKL: the sender
+/// drops the BKL only after sending the IPIs, so a handler that blocked on the
+/// BKL could stall the very wait it exists to satisfy. The arch handler flushes
+/// the local TLB and EOIs the LAPIC around this call.
+///
+/// An index outside `CONFIG_MAX_CPUS` is ignored rather than panicking.
+pub fn smp_tlb_ack(cpu: u32) {
+    if let Some(slot) = TLB_ACK.get(cpu as usize) {
+        // Release: the arch handler flushes the local TLB before calling this,
+        // and the sender's Acquire load must not observe the ack before the
+        // flush is complete.
+        slot.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// How many TLB-shootdown IPIs logical CPU `cpu` has taken.
+///
+/// Returns 0 for an index outside `CONFIG_MAX_CPUS`, so a caller polling a CPU
+/// that never came online sees "no ack" instead of panicking.
+pub fn smp_tlb_ack_count(cpu: u32) -> u32 {
+    TLB_ACK
+        .get(cpu as usize)
+        .map(|slot| slot.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Flush every other ready CPU's TLB after a local mapping change.
+///
+/// For each target selected by `cpu_mask` this records the target's
+/// acknowledgement count, rings its TLB vector, then drops the BKL and enables
+/// interrupts while it waits for the counts to advance. Dropping the BKL is the
+/// deadlock fix: a target can be spinning for the BKL with interrupts masked,
+/// and it cannot take the IPI until it acquires and releases the lock.
+/// `bkl_release_all` clears the recursion depth as well, so an interrupt taken
+/// during the wait sees a free lock rather than a stale "already held" depth.
+/// The wait is bounded: a CPU that never acknowledges stops the wait instead of
+/// hanging the boot, and the caller's own count comparison reports the miss.
+///
+/// # Safety
+///
+/// Must be called with the BKL held at recursion depth one (a syscall or kernel
+/// entry path) and interrupts disabled. `cpu_mask` need not be in range; bits
+/// above `NCPUS` and CPUs that are not ready are ignored.
+#[cfg(any(feature = "sim", target_arch = "x86_64"))]
+pub unsafe fn smp_tlb_shootdown(cpu_mask: u32) {
+    let ncpus = NCPUS.load(Ordering::Relaxed).min(CONFIG_MAX_CPUS as u32);
+    // SAFETY: `cpu_id` reads this CPU's per-CPU logical id.
+    let mycpu = unsafe { cpu_id() };
+    let mut targets = [0u32; CONFIG_MAX_CPUS];
+    let mut before = [0u32; CONFIG_MAX_CPUS];
+    let mut sent = 0usize;
+    for cpu in 0..ncpus {
+        if cpu == mycpu || cpu_mask & (1u32 << cpu) == 0 || !cpu_is_ready(cpu) {
+            continue;
+        }
+        before[sent] = smp_tlb_ack_count(cpu);
+        targets[sent] = cpu;
+        sent += 1;
+        // SAFETY: the caller holds the BKL and the LAPIC is up; this only
+        // rings the target's TLB vector.
+        unsafe { crate::hal::arch_send_tlb_ipi(hw_id(cpu)) };
+    }
+    if sent == 0 {
+        return;
+    }
+
+    // SAFETY: the caller holds the BKL. Clear its depth and unlock so a target
+    // spinning for the BKL can take the IPI, then let interrupts through so
+    // this CPU can service a pending one while it waits.
+    unsafe { crate::hal::bkl_release_all() };
+    unsafe { crate::hal::arch_enable_irqs() };
+
+    // Bounded: a few hundred million `pause` iterations is longer than any IPI
+    // round trip and still finite, so a dead CPU reports a miss instead of
+    // hanging the boot.
+    const SPIN_LIMIT: u32 = 200_000_000;
+    for _ in 0..SPIN_LIMIT {
+        let mut acked = 0usize;
+        for i in 0..sent {
+            if smp_tlb_ack_count(targets[i]) != before[i] {
+                acked += 1;
+            }
+        }
+        if acked == sent {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    // Reacquire with interrupts off so the depth-one invariant the caller
+    // expects is restored before it resumes.
+    unsafe { crate::hal::arch_disable_irqs() };
+    // SAFETY: the depth is zero here (release_all above) and interrupts are
+    // off, so `bkl_enter` takes the lock and restores depth one.
+    unsafe { crate::hal::bkl_enter() };
 }
 
 // SMP initialisation
@@ -875,6 +984,31 @@ mod tests {
         assert_eq!(smp_ipi_alive_global_count(), before.wrapping_add(1));
     }
 
+    #[test]
+    fn test_smp_tlb_ack_increments_and_counts() {
+        reset_smp_globals();
+        let cpu = 3u32;
+        let before = smp_tlb_ack_count(cpu);
+        smp_tlb_ack(cpu);
+        assert_eq!(smp_tlb_ack_count(cpu), before.wrapping_add(1));
+        // A second ack for a different CPU must not touch this one's slot.
+        smp_tlb_ack(4);
+        assert_eq!(smp_tlb_ack_count(cpu), before.wrapping_add(1));
+        reset_smp_globals();
+    }
+
+    #[test]
+    fn test_smp_tlb_ack_out_of_range_is_noop() {
+        reset_smp_globals();
+        // Neither an out-of-table index nor `u32::MAX` may panic or credit a
+        // slot; a target the generic layer cannot name is a silent miss.
+        smp_tlb_ack(CONFIG_MAX_CPUS as u32);
+        smp_tlb_ack(u32::MAX);
+        assert_eq!(smp_tlb_ack_count(CONFIG_MAX_CPUS as u32), 0);
+        assert_eq!(smp_tlb_ack_count(u32::MAX), 0);
+        reset_smp_globals();
+    }
+
     /// Restore the SMP globals the module's tests share and run single-threaded
     /// in an unspecified order. Safe only because the host test harness is
     /// pinned to one thread by `.cargo/config.toml`.
@@ -885,6 +1019,9 @@ mod tests {
         NCPUS.store(1, Ordering::Relaxed);
         BSP_CPU_ID.store(0, Ordering::Relaxed);
         AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+        for slot in TLB_ACK.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
         let machine = crate::glo::MACHINE.get();
         // SAFETY: single-threaded test harness; no other test runs concurrently.
         unsafe {

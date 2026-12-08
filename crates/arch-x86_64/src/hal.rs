@@ -89,6 +89,36 @@ pub fn irq_save() -> bool {
     false
 }
 
+/// Enable maskable interrupts (set RFLAGS.IF).
+///
+/// Used at a documented safe point where the sender has dropped the BKL and
+/// must be able to take a pending IPI while it waits for a remote
+/// acknowledgement. Unlike [`irq_save`], this really toggles IF; the kernel
+/// entry paths rely on IF being clear, so callers restore that with
+/// [`arch_disable_irqs`] before reacquiring the BKL.
+///
+/// # Safety
+///
+/// Ring 0 only.
+pub unsafe fn arch_enable_irqs() {
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
+}
+
+/// Disable maskable interrupts (clear RFLAGS.IF).
+///
+/// Pairs with [`arch_enable_irqs`].
+///
+/// # Safety
+///
+/// Ring 0 only.
+pub unsafe fn arch_disable_irqs() {
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
+}
+
 /// Restore interrupts to the state reported by `irq_save`. No-op on x86
 /// (see `irq_save`).
 #[inline]
@@ -222,6 +252,21 @@ pub unsafe fn arch_send_smp_schedule_ipi(addr: u32) {
     // SAFETY: the caller guarantees the IPI subsystem is initialised.
     unsafe {
         crate::apic::send_ipi(addr, crate::apic::IPI_VECTOR_SCHED);
+    }
+}
+
+/// Ring the TLB-shootdown vector on the CPU whose hardware APIC id is `addr`.
+///
+/// # Safety
+///
+/// The caller must hold the BKL (the generic `smp_tlb_shootdown` does) and the
+/// local APIC plus this vector's IDT entry must already be installed. As with
+/// the schedule IPI, a missed delivery is deliberately ignored: the sender is
+/// bounded and reports the miss through its acknowledgement count.
+pub unsafe fn arch_send_tlb_ipi(addr: u32) {
+    // SAFETY: the caller guarantees the IPI subsystem is initialised.
+    unsafe {
+        crate::apic::send_ipi(addr, crate::apic::IPI_VECTOR_TLB);
     }
 }
 

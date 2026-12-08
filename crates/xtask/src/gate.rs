@@ -1237,6 +1237,18 @@ fn table() -> Vec<Gate> {
         ),
         g_cpus(
             2,
+            "smp-tlb",
+            X86_ONLY,
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            Action::Suite {
+                kind: SuiteKind::Boot,
+                markers: &["SMP: tlb ack 1/1", "ALL TESTS PASSED"],
+            },
+            "smp-tlb: an AP acknowledged a remote TLB shootdown ({arch})",
+        ),
+        g_cpus(
+            2,
             "smp-exec",
             ALL,
             Seconds::Fixed(120),
@@ -1300,6 +1312,10 @@ fn with_prepare(mut gate: Gate) -> Gate {
             Prepare::Arch("prepare-build-boot"),
             Prepare::Arch("prepare-mkfs"),
         ],
+        "smp-tlb" => &[
+            Prepare::Arch("prepare-build-boot"),
+            Prepare::Arch("prepare-mkfs"),
+        ],
         _ => gate.prepare,
     };
     gate
@@ -1330,6 +1346,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("boot", "x86"),
     ("smp", "x86"),
     ("smp-ipi", "x86"),
+    ("smp-tlb", "x86"),
     ("smp-exec", "x86"),
     ("fork", "x86"),
     ("waitid", "x86"),

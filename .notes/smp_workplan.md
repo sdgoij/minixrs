@@ -61,7 +61,7 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
-| SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | queued |
+| SMP-021 | M6 | `p_stale_tlb` and remote TLB shootdown (x86 done, no per-process mask yet; aarch64 broadcasts; riscv queued) | `crates/kernel/src/proc.rs`, `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | in progress |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/arch-*/src/alloc.rs`, `crates/xtask/src/gate.rs` | SMP-021 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | queued |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
@@ -471,6 +471,22 @@ once, immediately before it enters its first user process, and the `smp-exec`
 gate requires that marker alongside the counter line. If placement or the AP
 user-entry path regresses, the marker disappears and the gate fails even though
 two processes can still run on the BSP.
+
+SMP-021a added x86 remote TLB shootdown. A real 0xF3 entry (mirroring the
+schedule IPI) flushes the local TLB and credits a per-CPU `TLB_ACK`, without
+taking the BKL. `smp_tlb_shootdown(mask)` rings the targets, then drops the BKL
+(`bkl_release_all`, which clears the recursion depth) and enables interrupts
+while it waits, so a target spinning for the BKL can take the IPI; it reacquires
+at depth one with interrupts off. A boot self-check rings every ready AP and
+prints `SMP: tlb ack 1/1`; the new x86-only `smp-tlb` gate requires it. The one
+wired change site is `unmap_page`, which broadcasts to all other ready CPUs (no
+`p_stale_tlb` narrowing yet, so it is heavier than needed).
+
+aarch64's `tlbi ...is` already broadcasts, so it needs no port; riscv64 still
+uses a local `sfence.vma` and needs the SBI IPI task disambiguated (schedule vs
+TLB) before it can shoot down. `smp_tlb_shootdown` also assumes a depth-one BKL
+caller; the boot self-check wraps it in `bkl_enter`/`bkl_exit` to satisfy that,
+and a future non-BKL-holding caller should be guarded.
 
 ## SMP-014 design note
 

@@ -219,6 +219,28 @@ unsafe extern "C" fn sched_ipi_c_handler() {
     unsafe { arch_x86_64::hal::bkl_exit() };
 }
 
+/// TLB-shootdown handler body for the x86 local APIC.
+///
+/// Runs on the CPU that took the IPI with GS already pointing at that CPU's
+/// per-CPU record. It credits this CPU's acknowledgement, flushes the local TLB
+/// and EOIs the LAPIC. It deliberately does not take the BKL: the sender may be
+/// holding it while it waits for this ack, so a handler that blocked on the BKL
+/// would deadlock the shootdown.
+#[cfg(all(not(test), target_os = "minix", target_arch = "x86_64"))]
+unsafe extern "C" fn tlb_ipi_c_handler() {
+    let cpu = kernel::hal::current_cpu_id();
+    // SAFETY: called from the LAPIC TLB-IPI handler in ring 0; reloading the
+    // current CR3 flushes this CPU's non-global TLB entries.
+    //
+    // Flush before crediting the ack: the sender may reuse the unmapped frame
+    // as soon as it sees the count advance, so the local TLB must already be
+    // invalidated by then.
+    unsafe { arch_x86_64::asm::tlb_flush() };
+    kernel::smp::smp_tlb_ack(cpu);
+    // SAFETY: the IPI came from the LAPIC, so acknowledge it there.
+    unsafe { arch_x86_64::apic::eoi_lapic() };
+}
+
 /// Poll `smp_ipi_alive_count(cpu)` until the AP has taken the schedule IPI or
 /// the spin budget runs out. Bounded so a CPU that never acknowledges fails the
 /// gate instead of hanging the boot.
@@ -567,13 +589,14 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
 
             // The local APIC is enabled for INIT/SIPI, so an accidental IPI
             // (0xF1-0xF3) or the spurious vector (0xFF) can be delivered.
-            // Vector 0xF1 is the real schedule IPI: register its handler body
-            // and install the swapgs-aware entry. The halt and TLB vectors plus
-            // the spurious vector still point at a no-op `iretq` so an
-            // uninitialised entry cannot send the CPU to address 0.
+            // Vector 0xF1 is the real schedule IPI and 0xF3 is the real TLB
+            // shootdown: register each handler body and install the
+            // swapgs-aware entry. The halt vector and the spurious vector still
+            // point at a no-op `iretq` so an uninitialised entry cannot send the
+            // CPU to address 0.
             //
             // SAFETY: ring 0, before any AP is started, with the LAPIC up for
-            // IPI delivery; the handler is the kernel's own C body.
+            // IPI delivery; the handlers are the kernel's own C bodies.
             arch_x86_64::apic::set_sched_ipi_handler(sched_ipi_c_handler);
             let sched_entry = arch_x86_64::apic::sched_ipi_entry as *const () as u64;
             (*arch_x86_64::idt::IDT.get()).set_handler(
@@ -582,12 +605,16 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 0,
                 0,
             );
+            arch_x86_64::apic::set_tlb_ipi_handler(tlb_ipi_c_handler);
+            let tlb_entry = arch_x86_64::apic::tlb_ipi_entry as *const () as u64;
+            (*arch_x86_64::idt::IDT.get()).set_handler(
+                arch_x86_64::apic::IPI_VECTOR_TLB as usize,
+                tlb_entry,
+                0,
+                0,
+            );
             let ipi_noop = arch_x86_64::asm::ipi_noop_entry as *const () as u64;
-            for vector in [
-                arch_x86_64::apic::IPI_VECTOR_HALT,
-                arch_x86_64::apic::IPI_VECTOR_TLB,
-                0xFF,
-            ] {
+            for vector in [arch_x86_64::apic::IPI_VECTOR_HALT, 0xFF] {
                 (*arch_x86_64::idt::IDT.get()).set_handler(vector as usize, ipi_noop, 0, 0);
             }
         }
@@ -683,6 +710,50 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
             serial_write("/");
             serial_write_u64_dec(started as u64);
             serial_write(" CPUs acked\n");
+
+            // Self-check the TLB-shootdown path before userland starts. Ringing
+            // every ready AP's TLB vector exercises the swapgs-aware entry, the
+            // flush and the bounded BKL-drop wait. The ack count is read back
+            // from `TLB_ACK` so a missed delivery shows up here instead of only
+            // under a later unmap.
+            let mut tlb_mask = 0u32;
+            let mut tlb_sent = 0u32;
+            let mut tlb_before = [0u32; 32];
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                tlb_mask |= 1u32 << cpu;
+                tlb_before[cpu as usize] = kernel::smp::smp_tlb_ack_count(cpu);
+                tlb_sent += 1;
+            }
+            if tlb_sent != 0 {
+                // Hold the BKL: `smp_tlb_shootdown` drops and reacquires it
+                // around the wait, and it requires a depth-one caller.
+                unsafe { arch_x86_64::hal::bkl_enter() };
+                // SAFETY: the BKL is held at depth one and the LAPIC is up.
+                unsafe { kernel::smp::smp_tlb_shootdown(tlb_mask) };
+                unsafe { arch_x86_64::hal::bkl_exit() };
+
+                let mut tlb_acked = 0u32;
+                for cpu in 1..ncpus {
+                    if tlb_mask & (1u32 << cpu) == 0 {
+                        continue;
+                    }
+                    if kernel::smp::smp_tlb_ack_count(cpu) != tlb_before[cpu as usize] {
+                        tlb_acked += 1;
+                    } else {
+                        serial_write("SMP: cpu ");
+                        serial_write_u64_dec(cpu as u64);
+                        serial_write(" did not acknowledge the TLB IPI\n");
+                    }
+                }
+                serial_write("SMP: tlb ack ");
+                serial_write_u64_dec(tlb_acked as u64);
+                serial_write("/");
+                serial_write_u64_dec(tlb_sent as u64);
+                serial_write("\n");
+            }
         }
 
         let next_proc = unsafe { boot_init::enqueue_and_start(&boot_cfg, first_proc) };
