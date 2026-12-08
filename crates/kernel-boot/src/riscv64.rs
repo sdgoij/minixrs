@@ -840,11 +840,30 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
         }
         arch_riscv64::trap::register_page_fault_handler(riscv_pf_handler);
     }
-    // Register the supervisor software-interrupt handler. An SBI IPI sent by the
-    // BSP runs this on the target hart, which credits the global ack counter.
+    // Register the supervisor software-interrupt handler. riscv64 has one
+    // software interrupt, shared by the schedule IPI and the TLB shootdown: the
+    // sender posts a bit in `IPI_PENDING` before it rings the hart, and this
+    // reads and clears the bits to dispatch. The schedule path keeps the
+    // existing global acknowledgement so the `smp-ipi` gate still sees delivery;
+    // the TLB path flushes this hart's TLB and credits the per-CPU ack. It runs
+    // under the trap handler's single BKL entry, which is exactly why the
+    // shootdown sender drops the BKL before it waits: a target must never block
+    // on a lock the sender holds while waiting for that target's ack.
     unsafe {
         unsafe extern "C" fn riscv_sw_intr_handler() {
-            kernel::smp::smp_ipi_alive_global();
+            // SAFETY: the trap entry has published this hart's identity, and an
+            // IPI can only arrive after the arch entry brought the CPU up.
+            let cpu = unsafe { kernel::smp::cpu_id() };
+            let tasks = kernel::smp::smp_ipi_take(cpu);
+            if tasks & kernel::smp::IPI_SCHED != 0 {
+                kernel::smp::smp_ipi_alive_global();
+            }
+            if tasks & kernel::smp::IPI_TLB != 0 {
+                // Flush before the ack: the sender may reuse the unmapped frame
+                // as soon as it sees this CPU's count advance.
+                unsafe { arch_riscv64::hal::tlb_flush() };
+                kernel::smp::smp_tlb_ack(cpu);
+            }
         }
         arch_riscv64::trap::set_sw_intr_handler(riscv_sw_intr_handler);
     }
@@ -1048,6 +1067,50 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
             serial_write("/");
             serial_write_u64_dec(started as u64);
             serial_write(" CPUs acked\n");
+
+            // Self-check the TLB-shootdown path before userland starts. Ringing
+            // every ready AP's software interrupt again exercises the shared
+            // vector's pending-bit dispatch, the local flush and the bounded
+            // BKL-drop wait. The ack count is read back from `TLB_ACK` so a
+            // missed delivery shows up here instead of only under a later unmap.
+            let mut tlb_mask = 0u32;
+            let mut tlb_sent = 0u32;
+            let mut tlb_before = [0u32; kernel::smp::CONFIG_MAX_CPUS];
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                tlb_mask |= 1u32 << cpu;
+                tlb_before[cpu as usize] = kernel::smp::smp_tlb_ack_count(cpu);
+                tlb_sent += 1;
+            }
+            if tlb_sent != 0 {
+                // Hold the BKL: `smp_tlb_shootdown` drops and reacquires it
+                // around the wait, and it requires a depth-one caller.
+                unsafe { arch_riscv64::hal::bkl_enter() };
+                // SAFETY: the BKL is held at depth one and the trap vector is up.
+                unsafe { kernel::smp::smp_tlb_shootdown(tlb_mask) };
+                unsafe { arch_riscv64::hal::bkl_exit() };
+
+                let mut tlb_acked = 0u32;
+                for cpu in 1..ncpus {
+                    if tlb_mask & (1u32 << cpu) == 0 {
+                        continue;
+                    }
+                    if kernel::smp::smp_tlb_ack_count(cpu) != tlb_before[cpu as usize] {
+                        tlb_acked += 1;
+                    } else {
+                        serial_write("SMP: cpu ");
+                        serial_write_u64_dec(cpu as u64);
+                        serial_write(" did not acknowledge the TLB IPI\n");
+                    }
+                }
+                serial_write("SMP: tlb ack ");
+                serial_write_u64_dec(tlb_acked as u64);
+                serial_write("/");
+                serial_write_u64_dec(tlb_sent as u64);
+                serial_write("\n");
+            }
         }
 
         let boot_cfg = kernel_boot::boot_init::BootProcessConfig {

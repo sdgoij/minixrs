@@ -103,6 +103,36 @@ pub fn irq_restore(enabled: bool) {
     }
 }
 
+/// Enable S-mode interrupts (set `sstatus.SIE`).
+///
+/// Used at a documented safe point where the TLB-shootdown sender has dropped
+/// the BKL and must be able to take a pending IPI while it waits for a remote
+/// acknowledgement. Unlike [`irq_save`], this really sets SIE; the kernel entry
+/// paths expect it masked, so callers restore that with [`arch_disable_irqs`]
+/// before reacquiring the BKL.
+///
+/// # Safety
+///
+/// Ring-S only, with the trap vector installed.
+pub unsafe fn arch_enable_irqs() {
+    unsafe {
+        core::arch::asm!("csrs sstatus, 2", options(nomem, nostack));
+    }
+}
+
+/// Disable S-mode interrupts (clear `sstatus.SIE`).
+///
+/// Pairs with [`arch_enable_irqs`].
+///
+/// # Safety
+///
+/// Ring-S only.
+pub unsafe fn arch_disable_irqs() {
+    unsafe {
+        core::arch::asm!("csrc sstatus, 2", options(nomem, nostack));
+    }
+}
+
 pub fn read_cycles() -> u64 {
     // RISC-V has no rdtsc equivalent; the `time` CSR (read via `rdtime`)
     // is the free-running counter that the clock code uses for CPU-time
@@ -1297,6 +1327,22 @@ pub fn current_cpu_id() -> u32 {
 pub unsafe fn arch_send_smp_schedule_ipi(addr: u32) {
     // Best-effort send; see the note above on why the SBI result is dropped.
     let _ = crate::sbi::send_ipi(1, addr as u64);
+}
+
+/// Ring the TLB-shootdown IPI on the hart whose id is `hart`.
+///
+/// riscv64 has a single supervisor software interrupt, so the generic
+/// `smp_tlb_shootdown` posts the kernel's `IPI_TLB` bit for the target before it
+/// calls this; the target's trap handler dispatches on that bit and never on
+/// this raw send. The SBI error is dropped for the same reason as the schedule
+/// IPI: a missed delivery is reported by the bounded acknowledgement count.
+///
+/// # Safety
+///
+/// The caller must hold the BKL (the generic `smp_tlb_shootdown` does) and the
+/// target's trap vector and software-interrupt enable must be up.
+pub unsafe fn arch_send_tlb_ipi(hart: u32) {
+    let _ = crate::sbi::send_ipi(1, hart as u64);
 }
 
 /// Get the run queue head pointer array for the calling CPU.

@@ -1238,7 +1238,7 @@ fn table() -> Vec<Gate> {
         g_cpus(
             2,
             "smp-tlb",
-            X86_ONLY,
+            X86_RISCV,
             Seconds::Fixed(120),
             EMBEDDED_256,
             Action::Suite {
@@ -1372,6 +1372,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("boot", "riscv64"),
     ("smp", "riscv64"),
     ("smp-ipi", "riscv64"),
+    ("smp-tlb", "riscv64"),
     ("smp-exec", "riscv64"),
     ("fork", "riscv64"),
     ("waitid", "riscv64"),

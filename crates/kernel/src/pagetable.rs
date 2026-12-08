@@ -302,17 +302,20 @@ pub unsafe fn map_page(cr3: u64, va: u64, pa: u64, flags: u64) -> Result<(), Pag
 
 /// Flush other ready CPUs' TLBs after a local mapping change.
 ///
-/// x86_64 rings a TLB IPI per ready CPU and waits for each acknowledgement.
-/// aarch64's `tlbi ...is` is already broadcast to the inner-shareable domain
-/// by the local flush, and riscv64 has no remote shootdown yet, so both compile
-/// to nothing here. A uniprocessor boot, or a target that never came online, is
-/// skipped.
+/// x86_64 rings a TLB IPI per ready CPU and waits for each acknowledgement, and
+/// riscv64 does the same over its single software interrupt, whose SBI delivery
+/// carries a pending-work bit. aarch64's `tlbi ...is` is already broadcast to the
+/// inner-shareable domain by the local flush, so it compiles to nothing here. A
+/// uniprocessor boot, or a target that never came online, is skipped.
 ///
 /// # Safety
 ///
 /// Must be called with the BKL held at recursion depth one and interrupts
-/// disabled; the x86 path drops and reacquires the BKL around its wait.
-#[cfg(all(target_os = "minix", target_arch = "x86_64"))]
+/// disabled; the shootdown drops and reacquires the BKL around its wait.
+#[cfg(all(
+    target_os = "minix",
+    any(target_arch = "x86_64", target_arch = "riscv64")
+))]
 unsafe fn shoot_down_other_cpus() {
     let ncpus = crate::smp::NCPUS
         .load(core::sync::atomic::Ordering::Relaxed)
@@ -338,9 +341,12 @@ unsafe fn shoot_down_other_cpus() {
 ///
 /// # Safety
 ///
-/// No preconditions; the local flush already covers the arch's coherence
-/// model (aarch64 broadcast) or remote SMP is not wired yet (riscv64).
-#[cfg(not(all(target_os = "minix", target_arch = "x86_64")))]
+/// No preconditions; aarch64's local `tlbi ...is` already broadcasts to every
+/// CPU that could cache the entry.
+#[cfg(not(all(
+    target_os = "minix",
+    any(target_arch = "x86_64", target_arch = "riscv64")
+)))]
 unsafe fn shoot_down_other_cpus() {}
 
 /// Unmap a single 4KB page. Returns the old PTE value.

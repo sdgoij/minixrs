@@ -104,6 +104,23 @@ static IPI_ALIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// the wait, and a handler that blocked on it would stall the wait.
 static TLB_ACK: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
 
+// Per-CPU pending-IPI word.
+//
+// riscv64 has a single supervisor software interrupt, so its schedule IPI and
+// its TLB shootdown share one vector; a per-CPU bitset tells the target what a
+// delivery means. The sender posts the bit before it rings the hart, and the
+// target swaps the word to zero and dispatches each bit it finds. The other
+// arches route the two IPIs to distinct vectors and never read this, but posting
+// is harmless there and keeps the send path uniform.
+
+/// A schedule IPI is pending for this CPU.
+pub const IPI_SCHED: u32 = 1;
+
+/// A remote TLB shootdown is pending for this CPU.
+pub const IPI_TLB: u32 = 2;
+
+static IPI_PENDING: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
+
 // Sched IPI data (per-target-CPU, synchronised via BKL)
 
 /// Per-CPU sched-IPI payload.
@@ -359,6 +376,33 @@ pub fn smp_tlb_ack_count(cpu: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// Post IPI work `task` for logical CPU `cpu`.
+///
+/// The bits accumulate, so a second send before the target runs its handler does
+/// not lose the first. The arch send path calls this before it rings the target,
+/// so the bit is already visible when the interrupt arrives and the target's
+/// dispatcher can tell a schedule IPI from a TLB shootdown. An index outside
+/// `CONFIG_MAX_CPUS` is ignored rather than panicking.
+pub fn smp_ipi_post(cpu: u32, task: u32) {
+    if let Some(slot) = IPI_PENDING.get(cpu as usize) {
+        // Release: the bit must be visible to the target's take before the arch
+        // send makes the interrupt observable.
+        slot.fetch_or(task, Ordering::Release);
+    }
+}
+
+/// Take and clear the pending IPI work for logical CPU `cpu`.
+///
+/// Returns the bits posted since the last take, or 0 for an index outside
+/// `CONFIG_MAX_CPUS`. The swap both reads and clears in one step, so work posted
+/// after this take is handled on the next interrupt instead of being lost.
+pub fn smp_ipi_take(cpu: u32) -> u32 {
+    IPI_PENDING
+        .get(cpu as usize)
+        .map(|slot| slot.swap(0, Ordering::AcqRel))
+        .unwrap_or(0)
+}
+
 /// Flush every other ready CPU's TLB after a local mapping change.
 ///
 /// For each target selected by `cpu_mask` this records the target's
@@ -376,7 +420,7 @@ pub fn smp_tlb_ack_count(cpu: u32) -> u32 {
 /// Must be called with the BKL held at recursion depth one (a syscall or kernel
 /// entry path) and interrupts disabled. `cpu_mask` need not be in range; bits
 /// above `NCPUS` and CPUs that are not ready are ignored.
-#[cfg(any(feature = "sim", target_arch = "x86_64"))]
+#[cfg(any(feature = "sim", target_arch = "x86_64", target_arch = "riscv64"))]
 pub unsafe fn smp_tlb_shootdown(cpu_mask: u32) {
     let ncpus = NCPUS.load(Ordering::Relaxed).min(CONFIG_MAX_CPUS as u32);
     // SAFETY: `cpu_id` reads this CPU's per-CPU logical id.
@@ -391,8 +435,12 @@ pub unsafe fn smp_tlb_shootdown(cpu_mask: u32) {
         before[sent] = smp_tlb_ack_count(cpu);
         targets[sent] = cpu;
         sent += 1;
-        // SAFETY: the caller holds the BKL and the LAPIC is up; this only
-        // rings the target's TLB vector.
+        // Publish the TLB work bit before the send. riscv64's single software
+        // interrupt carries both the schedule IPI and this shootdown, and the
+        // target's dispatcher reads the bit to decide to flush and ack.
+        smp_ipi_post(cpu, IPI_TLB);
+        // SAFETY: the caller holds the BKL and the IPI subsystem is up; this
+        // only rings the target's TLB vector.
         unsafe { crate::hal::arch_send_tlb_ipi(hw_id(cpu)) };
     }
     if sent == 0 {
@@ -539,6 +587,10 @@ pub fn smp_ipi_halt_handler() {
 /// above. `cpu` need not be in range; an out-of-range id is ignored.
 pub unsafe fn smp_schedule(cpu: u32) {
     if cpu < NCPUS.load(Ordering::Relaxed) && cpu_is_ready(cpu) {
+        // Publish the work bit before the send: on riscv64 the schedule IPI and
+        // the TLB shootdown share one vector, so the target reads this word to
+        // tell them apart. Harmless on arches with a dedicated schedule vector.
+        smp_ipi_post(cpu, IPI_SCHED);
         // SAFETY: the caller guarantees the BKL/ordering contract above; the
         // arch HAL only touches this machine's interrupt controller.
         unsafe { crate::hal::arch_send_smp_schedule_ipi(hw_id(cpu)) };
@@ -1009,6 +1061,32 @@ mod tests {
         reset_smp_globals();
     }
 
+    #[test]
+    fn test_smp_ipi_post_take_roundtrip() {
+        reset_smp_globals();
+        // Posting sets the bits and taking returns and clears them in one step.
+        smp_ipi_post(2, IPI_SCHED | IPI_TLB);
+        assert_eq!(smp_ipi_take(2), IPI_SCHED | IPI_TLB);
+        // A second take sees nothing: the swap cleared the word.
+        assert_eq!(smp_ipi_take(2), 0);
+        // Work posted between takes survives to the next one, so a send that
+        // lands after the handler's take is not dropped.
+        smp_ipi_post(2, IPI_TLB);
+        assert_eq!(smp_ipi_take(2), IPI_TLB);
+        reset_smp_globals();
+    }
+
+    #[test]
+    fn test_smp_ipi_post_out_of_range_is_noop() {
+        reset_smp_globals();
+        // Neither an out-of-table index nor `u32::MAX` may panic or store a bit.
+        smp_ipi_post(CONFIG_MAX_CPUS as u32, IPI_TLB);
+        smp_ipi_post(u32::MAX, IPI_SCHED);
+        assert_eq!(smp_ipi_take(CONFIG_MAX_CPUS as u32), 0);
+        assert_eq!(smp_ipi_take(u32::MAX), 0);
+        reset_smp_globals();
+    }
+
     /// Restore the SMP globals the module's tests share and run single-threaded
     /// in an unspecified order. Safe only because the host test harness is
     /// pinned to one thread by `.cargo/config.toml`.
@@ -1020,6 +1098,9 @@ mod tests {
         BSP_CPU_ID.store(0, Ordering::Relaxed);
         AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
         for slot in TLB_ACK.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for slot in IPI_PENDING.iter() {
             slot.store(0, Ordering::Relaxed);
         }
         let machine = crate::glo::MACHINE.get();
