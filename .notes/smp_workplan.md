@@ -63,6 +63,9 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
+| SMP-030 | M5 | riscv64 AP local timer: each AP arms its own per-hart `stimecmp`; a per-CPU tick counter and a boot self-check prove the tick | `crates/arch-riscv64/src/clint.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/clock.rs`, `crates/xtask/src/gate.rs` | SMP-021 | done |
+| SMP-031 | M5 | aarch64 AP local timer: the AP arms CNTP and enables the timer PPI | aarch64 arch and boot files | SMP-030 | queued |
+| SMP-032 | M5 | x86_64 AP timer: calibrate the LAPIC against the PIT, start it on every CPU, mask the PIT once live | x86_64 arch and boot files | SMP-030 | queued |
 | SMP-023 | M7 | Remove scaffolding, docs, `KNOWN_ISSUES.md` | `.notes/smp.md`, `.notes/porting_plan.md`, `KNOWN_ISSUES.md` | all | done |
 | SMP-024 | M5 | Recursive per-CPU BKL primitive and x86 entry/exit placement (GS identity) | `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-x86_64/src/spinlock.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/kernel-boot/src/main.rs` | SMP-020a | done |
 | SMP-025 | M5 | Recursive per-CPU BKL primitive and aarch64 entry/exit placement (TPIDR_EL1 identity) | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/hal.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs` | SMP-019 | done |
@@ -550,6 +553,21 @@ depth-one BKL caller.
   `test_shootdown_mask_caps_at_32_cpus`, cover the pure `shootdown_mask_for`
   helper. `clear_page` still has no remote flush; that is a separate, deliberate
   gap.
+- 2026-12-08: SMP-030 done. riscv64 APs now run their own local timer instead
+  of relying on the BSP's. Each AP calls `arch_riscv64::clint::init_timer(100)`
+  in `ap_main`, which programs its per-hart `stimecmp` and sets `sie.STIE`; the
+  tick then reaches the same trap handler the BSP uses, which takes the BKL and
+  preempts a user-mode process on that hart. `kernel/src/clock.rs`
+  `timer_int_handler` now calls a generic `smp_timer_tick(cpu)` before the
+  existing accounting, and `kernel/src/smp.rs` gained the per-CPU
+  `TIMER_TICKS` counter with `smp_timer_tick`/`smp_timer_ticks` and host tests,
+  so the tick is observable. A riscv64 boot self-check polls every ready AP's
+  counter at BKL depth zero (the AP trap needs the BKL) and prints
+  `SMP: AP timer 1/1`; the new riscv64-only `smp-timer` gate requires that
+  marker. The idle-stop optimization (stop the local timer while an AP is idle)
+  is deferred: the timer is kept armed so the boot check can observe a tick, at
+  the cost of idle APs waking at the tick rate. aarch64 and x86_64 AP timers
+  are SMP-031 and SMP-032.
 
 ## SMP-014 design note
 

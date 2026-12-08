@@ -445,6 +445,7 @@ unsafe fn timer_tick(cpu: u32) {
 /// Must only be called from the timer interrupt context.
 pub unsafe fn timer_int_handler() {
     let cpu = crate::hal::current_cpu_id();
+    crate::smp::smp_timer_tick(cpu);
     timer_tick(cpu);
 }
 

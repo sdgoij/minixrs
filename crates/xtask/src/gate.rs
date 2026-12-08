@@ -1249,6 +1249,18 @@ fn table() -> Vec<Gate> {
         ),
         g_cpus(
             2,
+            "smp-timer",
+            &["riscv64"],
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            Action::Suite {
+                kind: SuiteKind::Boot,
+                markers: &["SMP: AP timer 1/1", "ALL TESTS PASSED"],
+            },
+            "smp-timer: an AP took a local timer tick ({arch})",
+        ),
+        g_cpus(
+            2,
             "smp-exec",
             ALL,
             Seconds::Fixed(120),
@@ -1316,6 +1328,10 @@ fn with_prepare(mut gate: Gate) -> Gate {
             Prepare::Arch("prepare-build-boot"),
             Prepare::Arch("prepare-mkfs"),
         ],
+        "smp-timer" => &[
+            Prepare::Arch("prepare-build-boot"),
+            Prepare::Arch("prepare-mkfs"),
+        ],
         _ => gate.prepare,
     };
     gate
@@ -1373,6 +1389,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("smp", "riscv64"),
     ("smp-ipi", "riscv64"),
     ("smp-tlb", "riscv64"),
+    ("smp-timer", "riscv64"),
     ("smp-exec", "riscv64"),
     ("fork", "riscv64"),
     ("waitid", "riscv64"),

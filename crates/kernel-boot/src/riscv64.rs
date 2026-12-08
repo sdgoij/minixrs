@@ -107,9 +107,9 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
 
         // The trap entry builds its frame below the interrupted SP and reads
         // sscratch to tell a U-mode trap (sscratch = this hart's stack top) from
-        // an S-mode one (sscratch = 0). This hart has no timer or IPI handler in
-        // this milestone, so a trap is a programming error, but installing the
-        // vector keeps a stray one from jumping to address 0.
+        // an S-mode one (sscratch = 0). Installing the vector is what lets this
+        // hart's own timer and SBI software interrupts reach the handler instead
+        // of jumping to address 0.
         let trap_vec = arch_riscv64::trap_asm::trap_vector_addr();
         core::arch::asm!("csrw stvec, {addr}", addr = in(reg) trap_vec, options(nomem, nostack));
 
@@ -125,18 +125,25 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
 
         // sscratch is 0 while in S-mode; a U-mode trap re-arms it to the top.
         core::arch::asm!("csrw sscratch, zero", options(nomem, nostack));
+
+        // Arm this hart's own local timer. `stimecmp` and `sie` are per-hart
+        // CSRs, so the BSP's boot-time `init_timer` covers only hart 0; each AP
+        // must program its own or a CPU-bound process placed here never
+        // preempts. `init_timer` also sets `sie.STIE`, which is the half that
+        // makes the deadline a real interrupt.
+        arch_riscv64::clint::init_timer(100);
     }
 
     kernel::smp::ap_mark_ready(logical as u32);
 
-    // Enable the supervisor software interrupt (`sie.SSIE`) and global
-    // interrupts (`sstatus.SIE`) so the BSP's SBI IPI reaches the trap handler.
-    // The AP has no timer (`clint::init_timer` is BSP-only) and its PLIC context
-    // is not enabled, so the SBI software interrupt is its only wakeup. The IPI
-    // is latched in `sip.SSIP`, so one that arrives just before this still
-    // delivers once SIE flips.
+    // Enable the supervisor software interrupt (`sie.SSIE`, for the BSP's SBI
+    // IPIs) and global interrupts (`sstatus.SIE`). The local timer armed above
+    // already set `sie.STIE`, so both the timer and the software interrupt can
+    // wake this hart. The IPI is latched in `sip.SSIP`, so one that arrives just
+    // before this still delivers once SIE flips.
     // SAFETY: ring-S CSR writes for this hart, whose trap vector is installed
-    // above; enabling interrupts only lets the registered IPI handler run.
+    // above; enabling interrupts only lets the registered timer and IPI handlers
+    // run.
     unsafe {
         core::arch::asm!("csrs sie, 2", options(nomem, nostack)); // SSIE
         core::arch::asm!("csrs sstatus, 2", options(nomem, nostack)); // SIE
@@ -147,7 +154,7 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
     // stolen from the BSP with `switch_to_user`, which releases the whole lock
     // depth and never returns. Once a process runs, its own post-syscall and
     // fault exits pick the next one. Idle with the BKL released and SIE on, so
-    // the SBI software interrupt (this hart's only wakeup) can fire;
+    // either the SBI software interrupt or the local timer tick can wake it;
     // `bkl_release_all` restores the SIE=1 this hart set above.
     unsafe {
         kernel::hal::bkl_enter();
@@ -167,7 +174,8 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
                     kernel::hal::bkl_release_all();
                     // SIE is on here (this hart enabled it above and
                     // `bkl_release_all` restores that state), so `wfi` sleeps
-                    // until the SBI software interrupt wakes it.
+                    // until the SBI software interrupt or the local timer tick
+                    // wakes it.
                     core::arch::asm!("wfi", options(nomem, nostack));
                     kernel::hal::bkl_enter();
                     kernel::hal::sched_set_cpu_idle(me, false);
@@ -1109,6 +1117,69 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
                 serial_write_u64_dec(tlb_acked as u64);
                 serial_write("/");
                 serial_write_u64_dec(tlb_sent as u64);
+                serial_write("\n");
+            }
+
+            // Self-check that each ready AP took a local timer tick. Every AP
+            // armed its own `stimecmp` and enabled `sie.STIE` before it marked
+            // itself ready, so a tick must reach the same trap handler that
+            // preempts a user process on that hart. Poll without the BKL: the
+            // AP's timer trap takes it, so holding it here would starve the very
+            // tick being waited for. A hart whose count never advances is
+            // reported with the value it reached so the failure is visible.
+            let mut timer_mask = 0u32;
+            let mut timer_sent = 0u32;
+            let mut timer_before = [0u32; kernel::smp::CONFIG_MAX_CPUS];
+            for cpu in 1..ncpus {
+                if !kernel::smp::cpu_is_ready(cpu) {
+                    continue;
+                }
+                timer_mask |= 1u32 << cpu;
+                timer_before[cpu as usize] = kernel::smp::smp_timer_ticks(cpu);
+                timer_sent += 1;
+            }
+            if timer_sent != 0 {
+                // Bounded so a hart whose timer never fires fails the check
+                // instead of hanging the boot. At 100 Hz on QEMU virt's 10 MHz
+                // timebase a tick lands well inside this budget.
+                const TIMER_SPIN_LIMIT: u32 = 10_000_000;
+                let mut spins = 0u32;
+                loop {
+                    let mut advanced = 0u32;
+                    for cpu in 1..ncpus {
+                        if timer_mask & (1u32 << cpu) == 0 {
+                            continue;
+                        }
+                        if kernel::smp::smp_timer_ticks(cpu) != timer_before[cpu as usize] {
+                            advanced += 1;
+                        }
+                    }
+                    if advanced == timer_sent || spins >= TIMER_SPIN_LIMIT {
+                        break;
+                    }
+                    spins += 1;
+                    core::hint::spin_loop();
+                }
+                let mut ticked = 0u32;
+                for cpu in 1..ncpus {
+                    if timer_mask & (1u32 << cpu) == 0 {
+                        continue;
+                    }
+                    let now = kernel::smp::smp_timer_ticks(cpu);
+                    if now != timer_before[cpu as usize] {
+                        ticked += 1;
+                    } else {
+                        serial_write("SMP: cpu ");
+                        serial_write_u64_dec(cpu as u64);
+                        serial_write(" took no timer tick (");
+                        serial_write_u64_dec(now as u64);
+                        serial_write(")\n");
+                    }
+                }
+                serial_write("SMP: AP timer ");
+                serial_write_u64_dec(ticked as u64);
+                serial_write("/");
+                serial_write_u64_dec(timer_sent as u64);
                 serial_write("\n");
             }
         }

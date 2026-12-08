@@ -93,6 +93,14 @@ static IPI_ALIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// the wait, and a handler that blocked on it would stall the wait.
 static TLB_ACK: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
 
+/// Per-CPU timer-tick counts, indexed by logical CPU id.
+///
+/// Every arch calls `smp_timer_tick` from `timer_int_handler`, so this is the
+/// generic proof that a CPU's local timer interrupt reached the kernel. A boot
+/// self-check polls an AP's slot to show its timer is armed, not that the BSP
+/// alone ticks.
+static TIMER_TICKS: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
+
 // Per-CPU pending-IPI word.
 //
 // riscv64 has a single supervisor software interrupt, so its schedule IPI and
@@ -329,6 +337,21 @@ pub fn smp_tlb_ack_count(cpu: u32) -> u32 {
     TLB_ACK
         .get(cpu as usize)
         .map(|slot| slot.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Record a timer tick on logical CPU `cpu`; out-of-range indices are ignored.
+pub fn smp_timer_tick(cpu: u32) {
+    if let Some(slot) = TIMER_TICKS.get(cpu as usize) {
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many timer ticks logical CPU `cpu` has taken; 0 for an out-of-range index.
+pub fn smp_timer_ticks(cpu: u32) -> u32 {
+    TIMER_TICKS
+        .get(cpu as usize)
+        .map(|slot| slot.load(Ordering::Relaxed))
         .unwrap_or(0)
 }
 
@@ -838,6 +861,31 @@ mod tests {
     }
 
     #[test]
+    fn test_smp_timer_tick_increments_and_counts() {
+        reset_smp_globals();
+        let cpu = 3u32;
+        let before = smp_timer_ticks(cpu);
+        smp_timer_tick(cpu);
+        assert_eq!(smp_timer_ticks(cpu), before.wrapping_add(1));
+        // A tick on a different CPU must not touch this one's slot.
+        smp_timer_tick(4);
+        assert_eq!(smp_timer_ticks(cpu), before.wrapping_add(1));
+        reset_smp_globals();
+    }
+
+    #[test]
+    fn test_smp_timer_tick_out_of_range_is_noop() {
+        reset_smp_globals();
+        // Neither an out-of-table index nor `u32::MAX` may panic or credit a
+        // slot; a reader polling an unnamed CPU sees a silent zero tick.
+        smp_timer_tick(CONFIG_MAX_CPUS as u32);
+        smp_timer_tick(u32::MAX);
+        assert_eq!(smp_timer_ticks(CONFIG_MAX_CPUS as u32), 0);
+        assert_eq!(smp_timer_ticks(u32::MAX), 0);
+        reset_smp_globals();
+    }
+
+    #[test]
     fn test_smp_ipi_post_take_roundtrip() {
         reset_smp_globals();
         // Posting sets the bits and taking returns and clears them in one step.
@@ -874,6 +922,9 @@ mod tests {
         BSP_CPU_ID.store(0, Ordering::Relaxed);
         AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
         for slot in TLB_ACK.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for slot in TIMER_TICKS.iter() {
             slot.store(0, Ordering::Relaxed);
         }
         for slot in IPI_PENDING.iter() {

@@ -51,7 +51,9 @@ pub fn read_time() -> u64 {
 ///
 /// # Safety
 ///
-/// Must be called once during boot, with interrupts disabled.
+/// Must be called once per hart (the BSP and each AP), with interrupts
+/// disabled on that hart. `stimecmp` and `sie` are per-hart CSRs, so each
+/// caller arms only its own timer.
 pub unsafe fn init_timer(interval_hz: u64) -> u64 {
     let timebase_hz = estimate_timebase();
     let interval_ticks = timebase_hz / interval_hz;
