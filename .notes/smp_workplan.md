@@ -44,10 +44,13 @@ the workspace gate after each wave.
 | SMP-008 | M2 | BKL entry/exit placement in the generic entry paths | `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs`, arch entry asm | SMP-007 | queued, moved to M2 with the first real second CPU |
 | SMP-009 | M1 | Split clock tick into global (BSP) and per-CPU layers | `crates/kernel/src/clock.rs` | SMP-007 | done |
 | SMP-010 | M2 | Idle loop and per-CPU idle proc (generic plus sim) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, `crates/arch-sim/src/hal.rs` | SMP-009 | queued, moved to M2 with the first real second CPU |
-| SMP-011 | M2 | x86 ACPI MADT parser (pure, host-tested) | `crates/arch-x86_64/src/acpi.rs` (new), `crates/arch-x86_64/src/lib.rs` | SMP-007 | queued |
-| SMP-012 | M2 | x86 APIC IPI send, LAPIC timer, x2APIC access | `crates/arch-x86_64/src/apic.rs` | SMP-011 | queued |
-| SMP-013 | M2 | x86 per-CPU GDT/TSS/IST/stacks and syscall statics | `crates/arch-x86_64/src/lib.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/segments.rs` | SMP-012 | queued |
-| SMP-014 | M2 | x86 AP trampoline and INIT/SIPI sequence | `crates/arch-x86_64/src/ap_trampoline.rs` (new), `crates/kernel-boot/src/main.rs` | SMP-013 | queued |
+| SMP-011 | M2 | x86 ACPI MADT parser (pure, host-tested) | `crates/arch-x86_64/src/acpi.rs` (new), `crates/arch-x86_64/src/lib.rs` | SMP-007 | done |
+| SMP-012 | M2 | x86 APIC IPI send, LAPIC timer, x2APIC access | `crates/arch-x86_64/src/apic.rs` | SMP-011 | done |
+| SMP-013a | M2 | x86 per-CPU GDT/TSS/IST/kernel stacks and GS base setup | `crates/arch-x86_64/src/lib.rs`, `crates/arch-x86_64/src/cpulocals.rs` | SMP-012 | done |
+| SMP-013b | M2 | x86 GS-relative syscall entry and per-CPU syscall statics | `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/cpulocals.rs`, `crates/arch-x86_64/src/lib.rs` | SMP-013a | done |
+| SMP-014a | M2 | x86 AP trampoline blob (built at 0x8000), mailbox layout, INIT/SIPI ICR delivery, sysretq `swapgs` | `crates/arch-x86_64/src/ap_trampoline.rs` (new), `crates/kernel-boot/src/ap_trampoline.S` (new), `crates/kernel-boot/src/ap_trampoline.ld` (new), `crates/kernel-boot/src/ap_trampoline.rs` (new), `crates/kernel-boot/build.rs`, `crates/kernel-boot/src/lib.rs`, `crates/arch-x86_64/src/apic.rs`, `crates/arch-x86_64/src/asm.rs`, `crates/arch-x86_64/src/lib.rs` | SMP-013b | done |
+| SMP-014b | M2 | x86 `ap_entry`/`start_cpu`, `smp_init` boot wiring, ready handshake, `-smp N` gate | `crates/arch-x86_64/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/kernel/src/smp.rs`, `crates/xtask/src/gate.rs` | SMP-014a | done |
+| SMP-014c | M2 | Dynamically allocated AP kernel/IST stacks (restore the pre-SMP static footprint) | `crates/arch-x86_64/src/lib.rs`, `crates/kernel-boot/src/ap_trampoline.rs` | SMP-014b | done |
 | SMP-015 | M3 | riscv DTB CPU enumeration | `crates/arch-common/src/fdt.rs`, `crates/arch-riscv64/src/hal.rs` | SMP-007 | queued |
 | SMP-016 | M3 | riscv SBI HSM/IPI, AP entry, per-hart init | `crates/arch-riscv64/src/sbi.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/arch-riscv64/src/cpulocals.rs` | SMP-015 | queued |
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | queued |
@@ -66,6 +69,19 @@ the workspace gate after each wave.
 - `just check` after wave 1, because the changes touch `arch-*` crates.
 - The indexed accessors have identical names and signatures on all four HALs, so
   SMP-006 can use them without arch `cfg`.
+
+## SMP-013 design note
+
+The syscall entry cannot keep `KERNEL_STACK_TOP` and `SAVED_USER_RSP` as single
+statics once two CPUs can run user processes. Move both into `CpuLocalVars` and
+reach them from `syscall_entry` with `gs:[offset]`; `swapgs` already makes GS
+the kernel per-CPU pointer on entry and restores the user GS before `iretq`.
+`init_tss_for_cpu(cpu)` owns the per-CPU `GS_BASE = cpu_local_vars(cpu)` and
+`KERNEL_GS_BASE = 0` setup. `current_cpu_index()` must then read the CPU index
+from the per-CPU struct under `cfg(target_os = "minix")`, and keep returning 0
+for host builds and unit tests. If the GS-relative operand cannot be expressed
+in `core::arch::asm!`, stop and report the exact error rather than introducing a
+scratch register that would clobber a syscall argument.
 
 ## Progress log
 
@@ -94,3 +110,148 @@ the workspace gate after each wave.
   validation: workspace tests all ok (kernel 433), clippy Finished, `just check`
   green, `cargo xtask gate-arches` rerun green with fresh logs for all six
   gates. M1 is complete and ready for its milestone commit.
+- 2026-12-08: M1 committed as `2f24323aa` (`feat(smp): add logical CPU init and
+  BSP-only ticks`). Working tree clean. M2 started: SMP-011 (ACPI/MADT parser)
+  and SMP-012 (APIC IPIs and LAPIC timer) assigned in parallel; neither changes
+  the boot path yet.
+- 2026-12-08: SMP-011 and SMP-012 reported green. Supervisor validation:
+  `cargo test -p arch-x86_64` 316 passed (283 baseline + 22 ACPI + 11 APIC),
+  clippy clean, `cargo xtask check physmap` clean, `just check` green. The ACPI
+  agent corrected the brief on the x2APIC record layout: the id and flags sit at
+  record offsets 4 and 8 (payload 2 and 6), not payload 4 and 8. Nothing is
+  committed; that waits for the x86 `-smp 2` milestone. SMP-013 is next.
+- 2026-12-08: split SMP-013 into 013a (per-CPU GDT/TSS/IST/stacks and GS base) and
+  013b (GS-relative syscall entry). 013a assigned; `current_cpu_index()` stays 0
+  until 013b switches it to the GS field, so 013a changes no executed path on the
+  BSP beyond moving the same stack and TSS into per-CPU arrays.
+- 2026-12-08: SMP-013a and SMP-013b reported green and supervisor-validated.
+  `cargo test -p arch-x86_64` 324 passed, clippy clean, `just check` green
+  (static/header/physmap/riscv64), `cargo xtask gate qemu --arch x86` and
+  `--arch x86 boot` both report their pass marker. GS audit: the live BSP entry
+  path is `restore()` (conditional `swapgs` on an RPL 3 resume), so a syscall
+  entered from user mode swaps GS to the per-CPU record before `syscall_entry`
+  reads `gs:[off]`. `sysretq_to_user` and `boot_jump_to_user` are dead (no
+  caller) but encode kernel to user via `sysretq` without a `swapgs`; under the
+  new GS convention they would leave GS pointing at the per-CPU record in user
+  mode and fault on the first syscall. SMP-014 adds the missing `swapgs` to
+  both so they stay self-consistent. No M2 commit yet; that waits for the
+  `-smp 2` gate.
+- 2026-12-08: split SMP-014 into 014a (trampoline blob, mailbox, INIT/SIPI ICR
+  delivery, sysretq `swapgs`) and 014b (ap_entry/start_cpu, boot wiring, ready
+  handshake, `-smp N` gate). 014a changes no boot path, so it lands under the
+  existing UP gates; 014b is the `-smp 2` milestone. The M2 acceptance is
+  narrowed to "both CPUs reach ready"; concurrent user processes move to the
+  M5 gate because placement needs SCHED `pick_cpu`.
+- 2026-12-08: SMP-014a reported green. The trampoline assembles and links at
+  0x8000 to a 230-byte binary (limit 0xF00) and the 16 to 32 to 64-bit opcodes
+  decode as specified; the host suite is 332 passed (324 baseline + 4 mailbox
+  offset tests + 4 ICR delivery tests), clippy clean, `cargo xtask check
+  physmap`/`static`/`headers` clean, and a fresh `x86_64-pc-minix` build with
+  the stage1 rustc produces `ap_trampoline.bin`. No boot path changed. The
+  mailbox is `repr(C)` with `offset_of!` tests pinning offsets 0x00 to 0x28 and
+  size 0x30; INIT/SIPI ICR builders and `send_init_ipi`/`send_sipi` are added;
+  `sysretq_to_user` now executes `swapgs` before `sysretq`. SMP-014b is next.
+- 2026-12-08: SMP-014a moved the trampoline build from a new `arch-x86_64/build.rs`
+  to `kernel-boot/build.rs`. The arch placement broke `just userland-x86`:
+  `servers` depends on `kernel`, which depends on `arch-x86_64`, so the stage1
+  userland build compiled the new build script and its `host-tools` build-dep
+  into the shared release cache, and the next kernel image build failed with
+  `E0463: can't find crate for host_tools` (the stale-cache trap). `kernel-boot`
+  is never built by the host test/clippy or userland builds, so owning the blob
+  there keeps clang and `host-tools` off those paths. The arch crate keeps the
+  `ApMailbox` layout, `write_mailbox`/`read_ready` and `copy_to_low_memory(blob)`.
+  Supervisor validation: workspace tests all ok (arch 332, kernel 433), clippy
+  clean, `just check` green, and both `cargo xtask gate qemu --arch x86` and
+  `--arch x86 boot` report their pass marker. SMP-014a is complete.
+- 2026-12-08: SMP-014b reported green: x86 APs come online under `-smp 2`. The
+  generic core gained `smp_init_with(ncpus, bsp)` (with `smp_init` as the
+  single-CPU wrapper) and `ap_mark_ready`; `kernel-boot` gained `ap_entry`,
+  `ap_main` and `start_aps`; `arch-x86-64` gained `enable_local_apic_for_ipi`,
+  `write_ready`, `boot_gdt_base` and the `ipi_noop_entry` stub. The boot path
+  enables the LAPIC only for INIT/SIPI (`APIC_ENABLED` stays false, PIC still
+  acknowledges device IRQs) and installs the no-op stub at 0xF1-0xF3 and 0xFF.
+  The gate table gained `cpus` and multi-marker suites; `smp` boots the boot
+  image with `-smp 2`. Validation: `cargo test --workspace -j 4` all ok (arch
+  335, kernel 436, xtask 221), clippy clean, `just check` green, `gate smp
+  --arch x86` prints `SMP: discovered 2 CPUs`, `SMP: 2/2 CPUs online` and
+  `ALL TESTS PASSED`, and `gate boot --arch x86` / `gate qemu --arch x86` still
+  pass on the UP path. `naked_asm!` rejects `options(noreturn)`, so `ap_entry`
+  omits it and relies on `ap_main` diverging.
+- 2026-12-08: SMP-014c fixed the `fileread` regression the per-CPU static stacks
+  caused. `BOOT_KSTACK`/`BOOT_IST1_STACK`/`BOOT_IST2_STACK` in `arch-x86-64`
+  went back to single BSP cells; AP kernel/IST stacks are now allocated from the
+  frame allocator by `prepare_ap_stacks` (called from `start_aps` before each
+  AP), with their tops in `AP_*_TOP` tables, and `init_tss_for_cpu` reads them
+  through `kstack_top`/`ist_top` and bails if an AP has no stack. Removing 31
+  copies of the three stacks cut `.bss` by exactly 2,285,568 bytes (controlled
+  A/B on the boot-test recipe: 4,784,224 to 2,498,656), returning the static
+  footprint to its pre-SMP size and un-tripping the latent demand-paging defect
+  (`KNOWN_ISSUES` 63/78/79, not touched here). Validation: `gate fileread
+  --arch x86` passes (including step 12), `gate smp --arch x86` still prints
+  `SMP: 2/2 CPUs online` and `ALL TESTS PASSED`, `gate boot`/`gate qemu --arch
+  x86` pass, workspace tests clippy and `just check` green.
+- 2026-12-08: supervisor validation of M2: workspace tests all ok (arch 335,
+  kernel 436, xtask 221), clippy clean, `just check` green, `gate smp --arch
+  x86` reports `SMP: 2/2 CPUs online` and `ALL TESTS PASSED`, `gate boot`/`gate
+  qemu`/`gate fileread --arch x86` pass, and `cargo xtask gate-arches` prints
+  `every arch gate passed`. M2 is complete and is committed at the milestone
+  boundary. M3 (riscv64) is next.
+
+## SMP-014 design note
+
+The AP trampoline is assembled by `kernel-boot/build.rs` (not
+`arch-x86_64/build.rs`: the host test/clippy and the userland build pull in
+`arch-x86_64` but not `kernel-boot`, so the clang build stays off those paths)
+with clang and linked at 0x8000 through `ap_trampoline.ld`, then written to
+`OUT_DIR/ap_trampoline.bin` and pulled in with `include_bytes!` in `kernel-boot`
+under `cfg(all(target_os = "minix", target_arch = "x86_64"))`. Linking at
+0x8000 makes every absolute address in the 16 to 32 to 64-bit path correct
+without hand-computed relocations, which is why the C oracle links its
+trampoline the same way. `[0, identity_map_top())` is VA == PA in every address
+space, so 0x8000 is executable and its mailbox readable after paging turns on.
+The build script tolerates a missing toolchain (it skips a trampoline it cannot
+build), so a host or rust-analyzer build still works; the AP blob is consumed
+only by the minix x86_64 kernel build.
+
+Mailbox at physical 0x8000, written by the BSP, read by the AP before it has a
+GS base: `magic`, `cpu_index`, `cr3`, `stack_top`, `entry`, `ready` (the AP
+stamps `ready` after `ap_entry` has run its per-CPU init). The AP enters
+`ap_entry` with `rdi = cpu_index`.
+
+The AP enters `ap_entry` from the blob's `pm64_entry`, which has already enabled
+SSE (CR4.OSFXSR/OSXMMEXCPT, CR0.MP, EM/TS clear) and EFER.NXE/SCE while still in
+integer code, so `ap_entry` is a thin naked `call ap_main` and the Rust entry may
+touch SSE immediately. The trampoline leaves `rsp = stack_top` (16-byte aligned)
+at the `retfq` into the kernel, so the `call` gives `ap_main` the System V entry
+alignment (`rsp % 16 == 8`). `ap_main(cpu)` runs `init_tss_for_cpu(cpu)` first
+(per-CPU GDT, TSS and IST stacks, IDT and GS base), then points the syscall MSRs
+at the shared entry, brings this CPU's LAPIC up for IPIs with its timer masked
+(only the BSP drives the clock), stamps the mailbox `ready` field and
+`kernel::smp::ap_mark_ready`, then halts with interrupts off because no IPI
+handler is installed until SMP-015.
+
+The BSP turns the LAPIC on for INIT/SIPI through `apic::enable_local_apic_for_ipi`,
+which sets `APIC_MODE`/`APIC_BASE` and the SVR but deliberately leaves
+`APIC_ENABLED` false: the 8259 still delivers the timer and serial IRQs, and an
+APIC EOI for a PIC-delivered IRQ would wedge the timer. Because that enables the
+LAPIC without the real IPI handlers, `asm::ipi_noop_entry` (a bare `iretq`) is
+installed at 0xF1-0xF3 and the spurious vector 0xFF, so an accidental vector
+returns instead of jumping to address 0. SMP-015 replaces those entries.
+
+Only the BSP's kernel and IST stacks are static. An AP's stacks come from the
+frame allocator through `arch_x86_64::prepare_ap_stacks`, called by `start_aps`
+before the AP's mailbox is written; the tops live in `AP_*_TOP` and are read back
+by `kstack_top`/`ist_top`. `MAX_CPUS` stays 32 and the per-CPU storage for CPU
+records, GDTs and TSSes is unchanged, but the ~2.3 MiB of static stack arrays
+that shifting `MAX_CPUS` APs would add are gone, which is what keeps the kernel
+`.bss` and the allocator's free-frame layout at the M1 size the demand-paging
+path was last green on. `prepare_ap_stacks` runs only on the BSP before any AP
+exists, so the allocator is still single-writer there.
+
+`naked_asm!` rejects `options(noreturn)` (global_asm semantics), so `ap_entry`
+relies on `ap_main` never returning rather than marking the asm itself noreturn.
+
+`sysretq_to_user` and `boot_jump_to_user` enter user mode from kernel GS but
+execute `sysretq` without a `swapgs`; they are dead today but would fault on the
+first syscall under the new convention. SMP-014a adds the `swapgs` so the
+primitives stay consistent.

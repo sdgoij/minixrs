@@ -254,7 +254,7 @@ pub enum Action {
     },
     Suite {
         kind: SuiteKind,
-        marker: &'static str,
+        markers: &'static [&'static str],
     },
     Sequence(&'static [Stage]),
 }
@@ -285,6 +285,10 @@ pub struct Gate {
     /// The build recipe(s) that produce the artifact the gate boots.
     pub prepare: &'static [Prepare],
     pub action: Action,
+    /// CPUs QEMU exposes to the guest. Every gate but the SMP bring-up runs on
+    /// one; x86 appends `-smp <cpus>` to its suite command only when it exceeds
+    /// one, so an ordinary gate's QEMU line is unchanged.
+    pub cpus: u32,
     /// Printed on success. `{arch}`, `{image}` and `{qemu}` are substituted.
     pub verdict: &'static str,
 }
@@ -325,7 +329,25 @@ fn g(
             Image::Embedded | Image::SelfContained => BUILD,
         },
         action,
+        cpus: 1,
         verdict,
+    }
+}
+
+/// A gate that boots a guest with `cpus` CPUs. Only the SMP bring-up gate uses
+/// more than one, so this keeps the single-CPU `g` unchanged.
+fn g_cpus(
+    cpus: u32,
+    name: &'static str,
+    arches: &'static [&'static str],
+    seconds: Seconds,
+    layout: Layout,
+    action: Action,
+    verdict: &'static str,
+) -> Gate {
+    Gate {
+        cpus,
+        ..g(name, arches, seconds, layout, action, verdict)
     }
 }
 
@@ -1173,7 +1195,7 @@ fn table() -> Vec<Gate> {
             EMBEDDED_256,
             Action::Suite {
                 kind: SuiteKind::Test,
-                marker: "ALL TESTS PASSED",
+                markers: &["ALL TESTS PASSED"],
             },
             "qemu: the in-kernel suite passed ({arch})",
         ),
@@ -1184,9 +1206,21 @@ fn table() -> Vec<Gate> {
             EMBEDDED_256,
             Action::Suite {
                 kind: SuiteKind::Boot,
-                marker: "ALL TESTS PASSED",
+                markers: &["ALL TESTS PASSED"],
             },
             "boot: the boot suite passed ({arch})",
+        ),
+        g_cpus(
+            2,
+            "smp",
+            &["x86"],
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            Action::Suite {
+                kind: SuiteKind::Boot,
+                markers: &["SMP: 2/2 CPUs online", "ALL TESTS PASSED"],
+            },
+            "smp: both CPUs came online and the boot suite passed ({arch})",
         ),
     ];
 
@@ -1233,6 +1267,10 @@ fn with_prepare(mut gate: Gate) -> Gate {
             Prepare::Arch("prepare-build-boot"),
             Prepare::Arch("prepare-mkfs"),
         ],
+        "smp" => &[
+            Prepare::Arch("prepare-build-boot"),
+            Prepare::Arch("prepare-mkfs"),
+        ],
         _ => gate.prepare,
     };
     gate
@@ -1261,6 +1299,7 @@ pub fn list(out: &mut impl Write) -> io::Result<bool> {
 const ARCH_GATES: &[(&str, &str)] = &[
     ("qemu", "x86"),
     ("boot", "x86"),
+    ("smp", "x86"),
     ("fork", "x86"),
     ("waitid", "x86"),
     ("cabi", "x86"),
@@ -1363,7 +1402,9 @@ pub fn run(
         Action::Smoke(spec) => run_smoke(root, gate, arch, seconds, spec, "")?,
         Action::Boot { markers } => run_boot(root, gate, arch, seconds, markers)?,
         Action::Probe { probe, qmp } => run_probe(root, gate, arch, seconds, probe, qmp)?,
-        Action::Suite { kind, marker } => run_suite(root, gate, arch, seconds, kind, marker)?,
+        Action::Suite { kind, markers } => {
+            run_suite(root, gate, arch, seconds, kind, markers)?
+        }
         Action::Sequence(stages) => run_sequence(root, gate, arch, stages)?,
     };
     if !passed {
@@ -1408,7 +1449,7 @@ fn dry_run_gate(root: &Path, gate: Gate, arch: &'static Arch) -> io::Result<bool
             println!("cargo xtask probe {}", probe_name(probe));
         }
         Action::Suite { kind, .. } => {
-            let command = suite_command(root, arch, kind);
+            let command = suite_command(root, arch, kind, gate.cpus);
             println!("{}", shell_line(&command));
         }
         Action::Sequence(stages) => {
@@ -1521,24 +1562,28 @@ fn run_suite(
     arch: &'static Arch,
     seconds: u64,
     kind: SuiteKind,
-    marker: &str,
+    markers: &'static [&'static str],
 ) -> io::Result<bool> {
     let log = log_path(root, gate.name, arch, "");
-    let mut command = suite_command(root, arch, kind);
+    let mut command = suite_command(root, arch, kind, gate.cpus);
     let guest = Guest::spawn_tee(&mut command, &log)?;
 
-    // x86's kernel suite prints a different completion marker, so the table's
-    // marker is the common one and the x86 rewrite is here.
-    let wanted = if arch.name == "x86" && kind == SuiteKind::Test {
-        "-- done --"
+    // x86's kernel test suite prints a different completion marker, so the
+    // table's markers are the common ones and the x86 rewrite is here. Every
+    // other case waits for the table's markers, in the order they appear.
+    let wanted: Vec<&'static str> = if arch.name == "x86" && kind == SuiteKind::Test {
+        vec!["-- done --"]
     } else {
-        marker
+        markers.to_vec()
     };
-    let ok = guest.wait_for(wanted.as_bytes(), Duration::from_secs(seconds));
-    if !ok {
-        eprintln!("!! no {wanted:?} in {}", log.display());
-        eprintln!("{}", guest.tail(3000));
-        return Ok(false);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    for marker in &wanted {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !guest.wait_for(marker.as_bytes(), remaining) {
+            eprintln!("!! no {marker:?} in {}", log.display());
+            eprintln!("{}", guest.tail(3000));
+            return Ok(false);
+        }
     }
     if reported_failures(&guest) {
         eprintln!("!! failures reported in {}", log.display());
@@ -1877,7 +1922,7 @@ fn aarch_command(
 }
 
 /// The kernel and boot suites, whose images and devices differ from the gates'.
-fn suite_command(root: &Path, arch: &Arch, kind: SuiteKind) -> Command {
+fn suite_command(root: &Path, arch: &Arch, kind: SuiteKind, cpus: u32) -> Command {
     match arch.name {
         "x86" => {
             let (trampoline, binary) = match kind {
@@ -1886,6 +1931,11 @@ fn suite_command(root: &Path, arch: &Arch, kind: SuiteKind) -> Command {
             };
             let mut command = Command::new("qemu-system-x86_64");
             command.args(["-nographic", "-m", "256M", "-no-reboot"]);
+            // Only the SMP gate asks for more than one CPU, so a single-CPU
+            // suite keeps the exact QEMU line it had before.
+            if cpus > 1 {
+                command.arg("-smp").arg(cpus.to_string());
+            }
             command
                 .arg("-kernel")
                 .arg(root.join("target").join(trampoline));
@@ -2211,13 +2261,30 @@ mod tests {
     #[test]
     fn the_x86_suite_has_the_debug_exit_and_the_loader() {
         let arch = arch::resolve("x86").unwrap();
-        let command = suite_command(Path::new("root"), arch, SuiteKind::Boot);
+        let command = suite_command(Path::new("root"), arch, SuiteKind::Boot, 1);
         let words = command_words(&command);
         assert!(words.contains(&"isa-debug-exit".to_string()));
         assert!(words.iter().any(|word| word.contains("kernel-boot.bin")));
         assert!(words
             .iter()
             .any(|word| word.ends_with("kernel-boot-trampoline.elf")));
+    }
+
+    #[test]
+    fn the_smp_gate_asks_qemu_for_two_cpus() {
+        let gate = find("smp").expect("the smp gate exists");
+        assert_eq!(gate.cpus, 2);
+        let arch = arch::resolve("x86").unwrap();
+        let words = command_words(&suite_command(Path::new("root"), arch, SuiteKind::Boot, gate.cpus));
+        assert!(words.contains(&"-smp".to_string()));
+        assert!(words.contains(&"2".to_string()));
+    }
+
+    #[test]
+    fn a_single_cpu_suite_leaves_the_qemu_line_unchanged() {
+        let arch = arch::resolve("x86").unwrap();
+        let words = command_words(&suite_command(Path::new("root"), arch, SuiteKind::Boot, 1));
+        assert!(!words.contains(&"-smp".to_string()));
     }
 
     #[test]

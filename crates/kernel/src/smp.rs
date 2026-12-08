@@ -219,6 +219,20 @@ pub unsafe fn ap_boot_finished(_cpu: u32) {
     );
 }
 
+/// Mark logical CPU `cpu` ready once its arch entry has finished per-CPU init.
+///
+/// Called on the AP itself, after it has loaded its GDT/TSS/IDT, set its GS
+/// base and programmed its syscall MSRs. The BSP polls `ready` through
+/// [`cpu_is_ready`]; this publishes the AP into `CPUS` and bumps the booted
+/// counter the BSP waits on. An index outside `CPUS` is ignored rather than
+/// panicking, so a misconfigured hardware id cannot take the boot down.
+pub fn ap_mark_ready(cpu: u32) {
+    if let Some(info) = CPUS.get(cpu as usize) {
+        info.flags.fetch_or(CPU_IS_READY, Ordering::Relaxed);
+        AP_CPUS_BOOTED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 // SMP initialisation
 
 /// Errors from [`smp_init`].
@@ -235,16 +249,36 @@ pub enum SmpError {
 
 /// Initialise the generic SMP core for the CPUs the arch layer discovered.
 ///
-/// This milestone sets up the single-CPU skeleton only: it records the logical
-/// BSP id, marks it ready, and publishes the counts. Starting APs, the IPI
-/// paths, the BKL and the clock split are later chunks; see the tracker in
+/// This records the discovered CPU count and logical BSP id, clears the per-CPU
+/// flags, and marks only the BSP ready. Starting APs, the IPI paths, the BKL and
+/// the clock split are the arch entry and later chunks; see the tracker in
 /// `.notes/smp_workplan.md`.
+///
+/// `smp_init()` is the single-CPU case; an arch that discovered more than one
+/// CPU calls [`smp_init_with`] with the count and the BSP's logical id.
 ///
 /// # Safety
 ///
 /// Mutates kernel globals. Must be called once from the BSP during boot,
 /// before any other CPU is started.
 pub unsafe fn smp_init() -> Result<u32, SmpError> {
+    // SAFETY: the arch HAL reports the logical id of the running CPU; the
+    // caller guarantees this runs on the BSP during boot.
+    unsafe { smp_init_with(1, crate::hal::current_cpu_id()) }
+}
+
+/// Initialise the generic SMP core for `ncpus` discovered CPUs.
+///
+/// Same guards as [`smp_init`] plus the discovered count: the count must be
+/// non-zero, must fit `CPUS` and the arch's CPU storage, and `bsp` must be one
+/// of those CPUs. On success only `bsp` is marked ready; each AP marks itself
+/// ready via [`ap_mark_ready`] as it comes up.
+///
+/// # Safety
+///
+/// Mutates kernel globals. Must be called once from the BSP during boot,
+/// before any other CPU is started.
+pub unsafe fn smp_init_with(ncpus: u32, bsp: u32) -> Result<u32, SmpError> {
     let max = crate::hal::max_cpus();
     if max == 0 {
         return Err(SmpError::NoCpus);
@@ -253,9 +287,13 @@ pub unsafe fn smp_init() -> Result<u32, SmpError> {
     if max > CONFIG_MAX_CPUS {
         return Err(SmpError::TooManyCpus);
     }
-
-    let bsp = crate::hal::current_cpu_id();
-    if bsp as usize >= max {
+    if ncpus == 0 {
+        return Err(SmpError::NoCpus);
+    }
+    if ncpus as usize > max || ncpus as usize > CONFIG_MAX_CPUS {
+        return Err(SmpError::TooManyCpus);
+    }
+    if bsp as usize >= ncpus as usize {
         return Err(SmpError::BspOutOfRange);
     }
 
@@ -263,20 +301,20 @@ pub unsafe fn smp_init() -> Result<u32, SmpError> {
         cpu.flags.store(0, Ordering::Relaxed);
     }
     AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
-    NCPUS.store(1, Ordering::Relaxed);
+    NCPUS.store(ncpus, Ordering::Relaxed);
     BSP_CPU_ID.store(bsp, Ordering::Relaxed);
-    // `bsp < max <= CONFIG_MAX_CPUS`, so this index is in bounds.
+    // `bsp < ncpus <= CONFIG_MAX_CPUS`, so this index is in bounds.
     CPUS[bsp as usize]
         .flags
         .store(CPU_IS_READY, Ordering::Relaxed);
 
     let machine = crate::glo::MACHINE.get();
     unsafe {
-        (*machine).processors_count = 1;
+        (*machine).processors_count = ncpus;
         (*machine).bsp_id = bsp;
     }
 
-    Ok(1)
+    Ok(ncpus)
 }
 
 // IPI handlers
@@ -612,6 +650,75 @@ mod tests {
             NCPUS.store(1, Ordering::Relaxed);
             BSP_CPU_ID.store(0, Ordering::Relaxed);
             AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+            (*machine).processors_count = 1;
+            (*machine).bsp_id = 0;
+        }
+    }
+
+    #[test]
+    fn test_smp_init_with_two_cpus() {
+        // Reset through safe atomics so the assertions below cannot be satisfied
+        // by leftover state from a sibling test.
+        reset_smp_globals();
+
+        // SAFETY: single-threaded host test; no APs exist and only this test
+        // touches the globals at a time. `smp_init_with` publishes what the
+        // BSP discovered: two CPUs, with CPU 0 the bootstrap processor.
+        let result = unsafe { smp_init_with(2, 0) };
+        assert_eq!(result, Ok(2));
+        assert_eq!(cpu_count(), 2);
+        assert!(cpu_is_ready(0), "the BSP must be marked ready");
+        assert!(!cpu_is_ready(1), "an AP is not ready until it says so");
+        assert_eq!(online_cpu_count(), 1);
+
+        let machine = crate::glo::MACHINE.get();
+        assert_eq!(unsafe { (*machine).processors_count }, 2);
+
+        reset_smp_globals();
+    }
+
+    #[test]
+    fn test_ap_mark_ready_brings_the_second_cpu_online() {
+        reset_smp_globals();
+        // SAFETY: see `test_smp_init_with_two_cpus`.
+        unsafe { smp_init_with(2, 0) }.expect("two-CPU init succeeds");
+
+        // The AP marks itself ready from its own entry path.
+        ap_mark_ready(1);
+        assert!(cpu_is_ready(1));
+        assert_eq!(online_cpu_count(), 2);
+
+        reset_smp_globals();
+    }
+
+    #[test]
+    fn test_ap_mark_ready_out_of_range_is_noop() {
+        reset_smp_globals();
+        let before = AP_CPUS_BOOTED.load(Ordering::Relaxed);
+
+        // Neither an out-of-table index nor `u32::MAX` may panic or bump the
+        // booted counter; an unresolvable hardware id must not stall the boot.
+        ap_mark_ready(CONFIG_MAX_CPUS as u32);
+        ap_mark_ready(u32::MAX);
+        assert_eq!(AP_CPUS_BOOTED.load(Ordering::Relaxed), before);
+        assert!(!cpu_is_ready(CONFIG_MAX_CPUS as u32));
+
+        reset_smp_globals();
+    }
+
+    /// Restore the SMP globals the module's tests share and run single-threaded
+    /// in an unspecified order. Safe only because the host test harness is
+    /// pinned to one thread by `.cargo/config.toml`.
+    fn reset_smp_globals() {
+        for cpu in CPUS.iter() {
+            cpu.flags.store(0, Ordering::Relaxed);
+        }
+        NCPUS.store(1, Ordering::Relaxed);
+        BSP_CPU_ID.store(0, Ordering::Relaxed);
+        AP_CPUS_BOOTED.store(0, Ordering::Relaxed);
+        let machine = crate::glo::MACHINE.get();
+        // SAFETY: single-threaded test harness; no other test runs concurrently.
+        unsafe {
             (*machine).processors_count = 1;
             (*machine).bsp_id = 0;
         }

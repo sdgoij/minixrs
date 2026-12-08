@@ -18,7 +18,6 @@ use crate::asm;
 /// IA32_APIC_BASE MSR.
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
 
-#[allow(unused)]
 const APIC_ID_OFF: u32 = 0x20;
 const APIC_VERSION_OFF: u32 = 0x30;
 #[allow(unused)]
@@ -30,14 +29,16 @@ const APIC_LINT0_OFF: u32 = 0x350;
 const APIC_LINT1_OFF: u32 = 0x360;
 #[allow(unused)]
 const APIC_ERROR_OFF: u32 = 0x370;
-#[allow(unused)]
+/// LVT timer entry (xAPIC offset; also the x2APIC LVT timer MSR after shifting).
 const APIC_TIMER_OFF: u32 = 0x320;
-#[allow(unused)]
 const APIC_TIMER_INITCNT_OFF: u32 = 0x380;
-#[allow(unused)]
 const APIC_TIMER_CURRCNT_OFF: u32 = 0x390;
-#[allow(unused)]
 const APIC_TIMER_DIV_OFF: u32 = 0x3E0;
+
+/// Interrupt command register halves: separate MMIO words in xAPIC, the two
+/// halves of one MSR in x2APIC.
+const APIC_ICR_LOW_OFF: u32 = 0x300;
+const APIC_ICR_HIGH_OFF: u32 = 0x310;
 
 const IOAPIC_IOREGSEL: u64 = 0x00;
 const IOAPIC_IOWIN: u64 = 0x10;
@@ -85,16 +86,82 @@ static IOAPIC_BASE: AtomicU64 = AtomicU64::new(0);
 static APIC_MODE: ApicModeCell = ApicModeCell::new(ApicMode::PicOnly);
 static APIC_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Read an APIC MMIO register (xAPIC mode).
+/// Translate an APIC register offset to its x2APIC MSR address.
+///
+/// The x2APIC MSR bank starts at 0x800 and each register occupies one MSR, so
+/// the MMIO offset is shifted right by 4 (the xAPIC register stride).
+fn x2apic_msr(offset: u32) -> u32 {
+    0x800 + (offset >> 4)
+}
+
+/// Read the low 32 bits of an x2APIC register.
 ///
 /// # Safety
 ///
-/// `APIC_BASE` must be set to the APIC's *physical* base address, and the physmap installed.
-/// Calling this in x2APIC mode, or before the window exists, produces UB.
+/// Must be called in ring 0 with the local APIC in x2APIC mode.
+unsafe fn x2apic_read(offset: u32) -> u32 {
+    unsafe { asm::rdmsr(x2apic_msr(offset)) as u32 }
+}
+
+/// Write the low 32 bits of an x2APIC register, with the high half zero.
+///
+/// That is correct for every register used here except the ICR, whose high
+/// half carries the destination and is written as one 64-bit value.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC in x2APIC mode.
+unsafe fn x2apic_write(offset: u32, val: u32) {
+    unsafe { asm::wrmsr(x2apic_msr(offset), val as u64) }
+}
+
+/// Read a local APIC register in the active mode.
+///
+/// PIC-only systems have no APIC, so the read yields zero rather than touching
+/// an unmapped window.
+///
+/// # Safety
+///
+/// Must be called in ring 0. In xAPIC mode `APIC_BASE` must hold the physical
+/// base and the physmap must be installed.
 unsafe fn apic_read(offset: u32) -> u32 {
     unsafe {
+        match *APIC_MODE.get() {
+            ApicMode::X2Apic => x2apic_read(offset),
+            ApicMode::XApic => xapic_read(offset),
+            ApicMode::PicOnly => 0,
+        }
+    }
+}
+
+/// Write a local APIC register in the active mode.
+///
+/// PIC-only systems ignore the write.
+///
+/// # Safety
+///
+/// Must be called in ring 0. In xAPIC mode `APIC_BASE` must hold the physical
+/// base and the physmap must be installed.
+unsafe fn apic_write(offset: u32, val: u32) {
+    unsafe {
+        match *APIC_MODE.get() {
+            ApicMode::X2Apic => x2apic_write(offset, val),
+            ApicMode::XApic => xapic_write(offset, val),
+            ApicMode::PicOnly => {}
+        }
+    }
+}
+
+/// Read an APIC MMIO register (xAPIC mode only).
+///
+/// # Safety
+///
+/// `APIC_BASE` must be set to the APIC's physical base address, and the physmap
+/// installed. Calling this before the window exists produces UB.
+unsafe fn xapic_read(offset: u32) -> u32 {
+    unsafe {
         // The base is a physical address, and the registers are reached through the physmap rather
-        // than through the identity address the kernel also happens to have — the one P4 shrinks
+        // than through the identity address the kernel also happens to have, the one P4 shrinks
         // away (`.notes/physmap.md` P3c).
         let addr = crate::hal::phys_to_virt(APIC_BASE.load(Ordering::Relaxed) + offset as u64)
             as *const u32;
@@ -102,13 +169,13 @@ unsafe fn apic_read(offset: u32) -> u32 {
     }
 }
 
-/// Write an APIC MMIO register (xAPIC mode).
+/// Write an APIC MMIO register (xAPIC mode only).
 ///
 /// # Safety
 ///
-/// `APIC_BASE` must be set to the APIC's *physical* base address, and the physmap installed.
-/// Calling this in x2APIC mode, or before the window exists, produces UB.
-unsafe fn apic_write(offset: u32, val: u32) {
+/// `APIC_BASE` must be set to the APIC's physical base address, and the physmap
+/// installed. Calling this before the window exists produces UB.
+unsafe fn xapic_write(offset: u32, val: u32) {
     unsafe {
         let addr =
             crate::hal::phys_to_virt(APIC_BASE.load(Ordering::Relaxed) + offset as u64) as *mut u32;
@@ -370,6 +437,418 @@ pub unsafe fn detect_and_init() {
         init_ioapic();
 
         APIC_ENABLED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Choose the local-APIC access mode to use for IPI delivery from the values
+/// read out of `IA32_APIC_BASE`.
+///
+/// Returns `None` when the base is zero or the APIC is globally disabled, so
+/// the caller knows there is no LAPIC to program. Factored out of
+/// [`enable_local_apic_for_ipi`] so the decision is host-testable without the
+/// MSR reads.
+fn local_apic_ipi_mode(base: u64, enabled: bool, x2apic: bool) -> Option<ApicMode> {
+    if base == 0 || !enabled {
+        return None;
+    }
+    Some(if x2apic {
+        ApicMode::X2Apic
+    } else {
+        ApicMode::XApic
+    })
+}
+
+/// Enable the local APIC for IPI/INIT/SIPI delivery without switching device
+/// IRQ acknowledgement to the APIC.
+///
+/// The 8259 PIC still delivers the timer and serial interrupts, so
+/// `APIC_ENABLED` stays false and [`eoi`] keeps sending PIC EOIs. This only
+/// brings the LAPIC up far enough to send INIT/SIPI to the APs and to accept an
+/// IPI or spurious vector once the stubs are installed; migrating device IRQs to
+/// the I/O APIC is a later milestone. Returns false when no usable LAPIC is
+/// present, which keeps the caller on the uniprocessor path.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the identity map or physmap covering the APIC
+/// window. Executes `rdmsr`/`wrmsr` and, in xAPIC mode, MMIO writes.
+pub unsafe fn enable_local_apic_for_ipi() -> bool {
+    unsafe {
+        let base = detect_apic_base();
+        let Some(mode) = local_apic_ipi_mode(base, apic_is_enabled(), apic_is_x2apic()) else {
+            return false;
+        };
+
+        APIC_BASE.store(base, Ordering::Relaxed);
+        *APIC_MODE.get() = mode;
+
+        // Enabling the SVR lets the LAPIC accept IPIs and the spurious vector;
+        // LINT0 stays as firmware left it (ExtINT), so PIC IRQs keep arriving.
+        setup_svr();
+
+        // Intentionally leave APIC_ENABLED false: device IRQs are acknowledged
+        // through the PIC, and an APIC EOI for a PIC-delivered IRQ wedges the
+        // timer.
+        true
+    }
+}
+
+/// IPI vectors reserved for SMP control. The IDT entries that deliver them are
+/// installed with the AP bring-up path, not here.
+pub const IPI_VECTOR_SCHED: u8 = 0xF1;
+pub const IPI_VECTOR_HALT: u8 = 0xF2;
+pub const IPI_VECTOR_TLB: u8 = 0xF3;
+
+/// ICR low bit for an asserted level. Fixed delivery, physical destination and
+/// edge trigger are all encoded as zero, so only the level bit is set.
+const ICR_LEVEL_ASSERT: u32 = 1 << 14;
+/// Destination shorthand field position in the ICR low word.
+const ICR_SHORTHAND_SHIFT: u32 = 18;
+/// "All excluding self" shorthand, needed for TLB shootdown.
+const ICR_SHORTHAND_ALL_BUT_SELF: u32 = 3;
+/// Delivery-status bit in the ICR low word; set while a send is in flight.
+const ICR_DELIVERY_STATUS: u32 = 1 << 12;
+/// Bound on delivery-status polls. A LAPIC that never clears the bit must not
+/// wedge the CPU, so the caller sees failure instead.
+const ICR_POLL_LIMIT: u32 = 1_000_000;
+
+/// Read the current CPU's local APIC id.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn apic_id() -> u32 {
+    unsafe { apic_id_from_reg(*APIC_MODE.get(), apic_read(APIC_ID_OFF)) }
+}
+
+/// Extract the APIC id from a raw id-register value for a given mode.
+///
+/// xAPIC packs the 8-bit id into bits 24-31, x2APIC exposes the full id in the
+/// low 32 bits, and a PIC-only system has no APIC id.
+pub fn apic_id_from_reg(mode: ApicMode, reg: u32) -> u32 {
+    match mode {
+        ApicMode::X2Apic => reg,
+        ApicMode::XApic => (reg >> 24) & 0xFF,
+        ApicMode::PicOnly => 0,
+    }
+}
+
+/// Build the low half of the ICR for a fixed, edge-triggered, physical
+/// destination IPI with the level line asserted.
+///
+/// `dest_shorthand` is 0 for the destination field, 1 for self, 2 for all CPUs
+/// including self, or 3 for all CPUs excluding self.
+pub fn icr_low(dest_shorthand: u32, vector: u8) -> u32 {
+    let vector = vector as u32 & 0xFF;
+    let shorthand = (dest_shorthand & 0x3) << ICR_SHORTHAND_SHIFT;
+    vector | shorthand | ICR_LEVEL_ASSERT
+}
+
+/// Build the xAPIC ICR high half: the 8-bit destination id in bits 24-31.
+pub fn icr_high(dest_apic_id: u32) -> u32 {
+    (dest_apic_id & 0xFF) << 24
+}
+
+/// Build the low half of the x2APIC ICR. Same fixed fields as [`icr_low`], for
+/// a single physical destination.
+pub fn x2apic_icr_low(vector: u8) -> u32 {
+    (vector as u32 & 0xFF) | ICR_LEVEL_ASSERT
+}
+
+/// Build the x2APIC ICR high half: the full 32-bit destination id.
+pub fn x2apic_icr_high(dest_apic_id: u32) -> u32 {
+    dest_apic_id
+}
+
+/// Spin until the ICR delivery-status bit clears, bounded by [`ICR_POLL_LIMIT`].
+unsafe fn wait_for_ipi_delivery(read_icr: unsafe fn(u32) -> u32, offset: u32) -> bool {
+    let mut spins = 0u32;
+    unsafe {
+        while read_icr(offset) & ICR_DELIVERY_STATUS != 0 {
+            spins += 1;
+            if spins >= ICR_POLL_LIMIT {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    true
+}
+
+/// Send a fixed-delivery IPI to one physical destination.
+///
+/// Returns false in PIC-only mode or if the delivery-status bit never clears.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn send_ipi(dest_apic_id: u32, vector: u8) -> bool {
+    unsafe {
+        match *APIC_MODE.get() {
+            ApicMode::X2Apic => {
+                let icr = ((x2apic_icr_high(dest_apic_id) as u64) << 32)
+                    | x2apic_icr_low(vector) as u64;
+                asm::wrmsr(x2apic_msr(APIC_ICR_LOW_OFF), icr);
+                wait_for_ipi_delivery(x2apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::XApic => {
+                apic_write(APIC_ICR_HIGH_OFF, icr_high(dest_apic_id));
+                apic_write(APIC_ICR_LOW_OFF, icr_low(0, vector));
+                wait_for_ipi_delivery(apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::PicOnly => false,
+        }
+    }
+}
+
+/// Send a fixed-delivery IPI to every CPU except the caller.
+///
+/// Uses the all-excluding-self shorthand, so no destination id is written. The
+/// TLB shootdown path will use this.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn send_ipi_broadcast_excluding_self(vector: u8) -> bool {
+    unsafe {
+        match *APIC_MODE.get() {
+            ApicMode::X2Apic => {
+                let low = x2apic_icr_low(vector)
+                    | (ICR_SHORTHAND_ALL_BUT_SELF << ICR_SHORTHAND_SHIFT);
+                // The destination field is ignored under the shorthand.
+                asm::wrmsr(x2apic_msr(APIC_ICR_LOW_OFF), low as u64);
+                wait_for_ipi_delivery(x2apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::XApic => {
+                let low = icr_low(ICR_SHORTHAND_ALL_BUT_SELF, vector);
+                apic_write(APIC_ICR_LOW_OFF, low);
+                wait_for_ipi_delivery(apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::PicOnly => false,
+        }
+    }
+}
+
+/// Position of the delivery-mode field in the ICR low word.
+const ICR_DELIVERY_MODE_SHIFT: u32 = 8;
+/// INIT delivery mode (bits 8-10 = 101).
+const ICR_DELIVERY_INIT: u32 = 5;
+/// STARTUP (SIPI) delivery mode (bits 8-10 = 110).
+const ICR_DELIVERY_STARTUP: u32 = 6;
+/// Level-triggered bit in the ICR low word.
+const ICR_TRIGGER_LEVEL: u32 = 1 << 15;
+
+/// Build the ICR low word for an INIT to a single physical destination.
+///
+/// INIT is level-triggered with the level asserted and no shorthand; the
+/// vector field is ignored, so it is left zero. A matching deassert is not
+/// sent: the INIT delivery mode releases the line itself.
+pub fn icr_init_low() -> u32 {
+    (ICR_DELIVERY_INIT << ICR_DELIVERY_MODE_SHIFT) | ICR_TRIGGER_LEVEL | ICR_LEVEL_ASSERT
+}
+
+/// Build the ICR low word for a STARTUP (SIPI) to a single physical
+/// destination.
+///
+/// STARTUP is edge-triggered with no shorthand; the vector field carries the
+/// target page number (physical address >> 12), which for `0x8000` is `0x08`.
+pub fn icr_startup_low(page: u8) -> u32 {
+    (ICR_DELIVERY_STARTUP << ICR_DELIVERY_MODE_SHIFT) | (page as u32 & 0xFF)
+}
+
+/// Pack an x2APIC ICR value: the 32-bit destination id in the high half and the
+/// low word built by [`icr_init_low`] or [`icr_startup_low`] in the low half.
+pub fn x2apic_icr64(dest_apic_id: u32, low: u32) -> u64 {
+    ((dest_apic_id as u64) << 32) | low as u64
+}
+
+/// Send an INIT to one physical destination.
+///
+/// Returns false in PIC-only mode or if the delivery-status bit never clears.
+/// The caller is responsible for the INIT-to-SIPI delay.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn send_init_ipi(dest_apic_id: u32) -> bool {
+    unsafe {
+        match *APIC_MODE.get() {
+            ApicMode::X2Apic => {
+                let icr = x2apic_icr64(dest_apic_id, icr_init_low());
+                asm::wrmsr(x2apic_msr(APIC_ICR_LOW_OFF), icr);
+                wait_for_ipi_delivery(x2apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::XApic => {
+                apic_write(APIC_ICR_HIGH_OFF, icr_high(dest_apic_id));
+                apic_write(APIC_ICR_LOW_OFF, icr_init_low());
+                wait_for_ipi_delivery(apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::PicOnly => false,
+        }
+    }
+}
+
+/// Send a STARTUP (SIPI) to one physical destination, targeting the page at
+/// `page << 12`.
+///
+/// Returns false in PIC-only mode or if the delivery-status bit never clears.
+/// For the trampoline at `0x8000`, `page` is `0x08`. The caller sends the two
+/// SIPIs and honours the inter-SIPI delay.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn send_sipi(dest_apic_id: u32, page: u8) -> bool {
+    unsafe {
+        let low = icr_startup_low(page);
+        match *APIC_MODE.get() {
+            ApicMode::X2Apic => {
+                asm::wrmsr(x2apic_msr(APIC_ICR_LOW_OFF), x2apic_icr64(dest_apic_id, low));
+                wait_for_ipi_delivery(x2apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::XApic => {
+                apic_write(APIC_ICR_HIGH_OFF, icr_high(dest_apic_id));
+                apic_write(APIC_ICR_LOW_OFF, low);
+                wait_for_ipi_delivery(apic_read, APIC_ICR_LOW_OFF)
+            }
+            ApicMode::PicOnly => false,
+        }
+    }
+}
+
+/// LAPIC timer divide configuration for a divide-by-16 prescaler (value 0b0011).
+const APIC_TIMER_DIV_16: u32 = 0x3;
+
+/// Build an LVT timer entry: vector, optional periodic mode (bit 17) and mask
+/// (bit 16). Delivery mode stays Fixed (bits 8-10 zero).
+pub fn lvt_timer_value(vector: u8, periodic: bool, masked: bool) -> u32 {
+    let mut value = vector as u32 & 0xFF;
+    if periodic {
+        value |= 1 << 17;
+    }
+    if masked {
+        value |= 1 << 16;
+    }
+    value
+}
+
+/// Program and start the local APIC timer with the divide-by-16 prescaler.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn start_lapic_timer(vector: u8, initial_count: u32, periodic: bool) {
+    unsafe {
+        apic_write(APIC_TIMER_DIV_OFF, APIC_TIMER_DIV_16);
+        apic_write(APIC_TIMER_OFF, lvt_timer_value(vector, periodic, false));
+        apic_write(APIC_TIMER_INITCNT_OFF, initial_count);
+    }
+}
+
+/// Mask the local APIC timer and zero its initial count.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn stop_lapic_timer() {
+    unsafe {
+        apic_write(APIC_TIMER_OFF, lvt_timer_value(0, false, true));
+        apic_write(APIC_TIMER_INITCNT_OFF, 0);
+    }
+}
+
+/// Remaining count of the local APIC timer, or 0 once it has fired.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled.
+pub unsafe fn lapic_timer_current() -> u32 {
+    unsafe { apic_read(APIC_TIMER_CURRCNT_OFF) }
+}
+
+/// Scale a measured LAPIC tick count to the initial count for `target_hz`.
+///
+/// `elapsed_ticks` is how many LAPIC ticks elapsed over `elapsed_us`
+/// microseconds. The result is the count for one period of `target_hz`,
+/// saturated to 32 bits. A zero input yields zero instead of a divide by zero.
+pub fn calibrate_lapic_timer_from_elapsed(
+    elapsed_ticks: u32,
+    elapsed_us: u32,
+    target_hz: u32,
+) -> u32 {
+    if elapsed_us == 0 || target_hz == 0 {
+        return 0;
+    }
+    let numerator = elapsed_ticks as u64 * 1_000_000;
+    let denominator = elapsed_us as u64 * target_hz as u64;
+    (numerator / denominator).min(u32::MAX as u64) as u32
+}
+
+/// PIT channel 2 gate and status port: bit 0 gates the channel, bit 1 enables
+/// the speaker, bit 5 reflects the channel's output.
+const PIT_CH2_GATE_PORT: u16 = 0x61;
+const PIT_CH2_GATE: u8 = 1 << 0;
+const PIT_CH2_SPEAKER: u8 = 1 << 1;
+const PIT_CH2_OUT: u8 = 1 << 5;
+/// PIT channel 2 data port.
+const PIT_DATA2: u16 = 0x42;
+/// Channel 2, lobyte/hibyte access, mode 0 (output goes high on terminal count).
+const PIT_CH2_MODE0: u8 = 0xB0;
+/// About 10 ms at `PIT_BASE_FREQ`, long enough to measure and well inside the
+/// 16-bit counter's 54 ms maximum.
+const PIT_CH2_COUNT: u16 = 11_932;
+/// Bound on output polling; each iteration is one port read.
+const PIT_CALIBRATION_POLL_LIMIT: u32 = 1_000_000;
+
+/// Calibrate the local APIC timer against PIT channel 2.
+///
+/// Boot-only. It must run once on the BSP with the LAPIC enabled and PIT
+/// channel 2 otherwise idle. It starts the LAPIC timer one-shot and masked with
+/// a full count, waits for the PIT reference interval, and scales the elapsed
+/// count for `target_hz`. Returns 0 if the interval never completes. The PIT
+/// gate and speaker state are restored before returning.
+///
+/// # Safety
+///
+/// Must be called in ring 0 with the local APIC enabled. Programs PIT channel 2
+/// directly, so it must not race a live channel 2 user.
+pub unsafe fn calibrate_lapic_timer(target_hz: u32) -> u32 {
+    unsafe {
+        let saved = asm::inb(PIT_CH2_GATE_PORT);
+        // Gate the channel off and silence the speaker while it is repurposed.
+        asm::outb(PIT_CH2_GATE_PORT, saved & !(PIT_CH2_GATE | PIT_CH2_SPEAKER));
+        asm::outb(PIT_CMD, PIT_CH2_MODE0);
+        asm::outb(PIT_DATA2, (PIT_CH2_COUNT & 0xFF) as u8);
+        asm::outb(PIT_DATA2, (PIT_CH2_COUNT >> 8) as u8);
+
+        // One-shot, masked, full count, so the counter cannot wrap during the
+        // reference interval.
+        apic_write(APIC_TIMER_DIV_OFF, APIC_TIMER_DIV_16);
+        apic_write(APIC_TIMER_OFF, lvt_timer_value(0, false, true));
+        apic_write(APIC_TIMER_INITCNT_OFF, 0xFFFF_FFFF);
+
+        // Opening the gate starts the count; the output rises on terminal
+        // count.
+        asm::outb(PIT_CH2_GATE_PORT, (saved & !PIT_CH2_SPEAKER) | PIT_CH2_GATE);
+        let mut completed = false;
+        for _ in 0..PIT_CALIBRATION_POLL_LIMIT {
+            if asm::inb(PIT_CH2_GATE_PORT) & PIT_CH2_OUT != 0 {
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        let remaining = apic_read(APIC_TIMER_CURRCNT_OFF);
+        apic_write(APIC_TIMER_INITCNT_OFF, 0);
+        asm::outb(PIT_CH2_GATE_PORT, saved);
+
+        if !completed {
+            return 0;
+        }
+        let elapsed_ticks = 0xFFFF_FFFFu32.wrapping_sub(remaining);
+        let elapsed_us = (PIT_CH2_COUNT as u64 * 1_000_000 / PIT_BASE_FREQ as u64) as u32;
+        calibrate_lapic_timer_from_elapsed(elapsed_ticks, elapsed_us, target_hz)
     }
 }
 
@@ -895,6 +1374,16 @@ pub unsafe extern "C" fn timer_isr_c_handler() {
 #[cfg(target_os = "minix")]
 pub unsafe extern "C" fn timer_isr_entry() {
     core::arch::naked_asm!(
+        // Conditional swapgs: an interrupt taken from user mode still has the
+        // user GS base, so swap to the kernel GS before any handler reads
+        // per-CPU state; an interrupt taken in kernel mode already has it and
+        // must not swap. This is the pair for the user-mode resume through
+        // `restore`, which swaps back to the user GS on the way to iretq. The
+        // kernel-mode return below does not swap.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     3f",
+        "swapgs",
+        "3:",
         // Save ALL general-purpose registers (15 pushes = 120 bytes).
         "push rax",
         "push rcx",
@@ -1039,6 +1528,16 @@ pub unsafe fn set_serial_isr_handler(handler: SerialIsrFn) {
 #[cfg(target_os = "minix")]
 pub unsafe extern "C" fn serial_isr_entry() {
     core::arch::naked_asm!(
+        // Conditional swapgs: an interrupt taken from user mode still has the
+        // user GS base, so swap to the kernel GS before any handler reads
+        // per-CPU state; an interrupt taken in kernel mode already has it and
+        // must not swap. This is the pair for the user-mode resume through
+        // `restore`, which swaps back to the user GS on the way to iretq. The
+        // kernel-mode return below does not swap.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     5f",
+        "swapgs",
+        "5:",
         // Save ALL general-purpose registers (15 pushes = 120 bytes).
         "push rax",
         "push rcx",
@@ -1215,6 +1714,16 @@ pub unsafe fn set_kbd_isr_handler(handler: KbdIsrFn) {
 #[cfg(target_os = "minix")]
 pub unsafe extern "C" fn kbd_isr_entry() {
     core::arch::naked_asm!(
+        // Conditional swapgs: an interrupt taken from user mode still has the
+        // user GS base, so swap to the kernel GS before any handler reads
+        // per-CPU state; an interrupt taken in kernel mode already has it and
+        // must not swap. This is the pair for the user-mode resume through
+        // `restore`, which swaps back to the user GS on the way to iretq. The
+        // kernel-mode return below does not swap.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     5f",
+        "swapgs",
+        "5:",
         "push rax",
         "push rcx",
         "push rdx",
@@ -1361,6 +1870,16 @@ pub unsafe fn set_mouse_isr_handler(handler: MouseIsrFn) {
 #[cfg(target_os = "minix")]
 pub unsafe extern "C" fn mouse_isr_entry() {
     core::arch::naked_asm!(
+        // Conditional swapgs: an interrupt taken from user mode still has the
+        // user GS base, so swap to the kernel GS before any handler reads
+        // per-CPU state; an interrupt taken in kernel mode already has it and
+        // must not swap. This is the pair for the user-mode resume through
+        // `restore`, which swaps back to the user GS on the way to iretq. The
+        // kernel-mode return below does not swap.
+        "test   qword ptr [rsp + 8], 3",
+        "jz     5f",
+        "swapgs",
+        "5:",
         "push rax",
         "push rcx",
         "push rdx",
@@ -1742,6 +2261,24 @@ mod tests {
     }
 
     #[test]
+    fn test_local_apic_ipi_mode_rejects_missing_apic() {
+        assert_eq!(local_apic_ipi_mode(0, true, false), None);
+        assert_eq!(local_apic_ipi_mode(DEFAULT_APIC_BASE, false, false), None);
+    }
+
+    #[test]
+    fn test_local_apic_ipi_mode_picks_xapic_or_x2apic() {
+        assert_eq!(
+            local_apic_ipi_mode(DEFAULT_APIC_BASE, true, false),
+            Some(ApicMode::XApic)
+        );
+        assert_eq!(
+            local_apic_ipi_mode(DEFAULT_APIC_BASE, true, true),
+            Some(ApicMode::X2Apic)
+        );
+    }
+
+    #[test]
     fn test_pic_imr_port_irq0_is_master() {
         assert_eq!(pic_imr_port(0), crate::interrupt::PIC_MASTER_DATA);
     }
@@ -1854,5 +2391,159 @@ mod tests {
         let a = ApicMode::XApic;
         let _b = a;
         let _c = a;
+    }
+
+    #[test]
+    fn test_icr_low_fixed_fields() {
+        let low = icr_low(0, IPI_VECTOR_SCHED);
+        assert_eq!(low & 0xFF, IPI_VECTOR_SCHED as u32);
+        assert_eq!((low >> 8) & 0x7, 0, "delivery mode is Fixed");
+        assert_eq!((low >> 11) & 0x1, 0, "physical destination");
+        assert_eq!((low >> 14) & 0x1, 1, "level asserted");
+        assert_eq!((low >> 15) & 0x1, 0, "edge triggered");
+        assert_eq!((low >> 18) & 0x3, 0, "no shorthand");
+        assert_eq!(low, 0x4000 | IPI_VECTOR_SCHED as u32);
+    }
+
+    #[test]
+    fn test_icr_low_shorthand() {
+        let low = icr_low(3, IPI_VECTOR_TLB);
+        assert_eq!((low >> 18) & 0x3, 3);
+        assert_eq!(low & 0xFF, IPI_VECTOR_TLB as u32);
+        assert_eq!((low >> 14) & 0x1, 1);
+        assert_eq!((low >> 15) & 0x1, 0);
+    }
+
+    #[test]
+    fn test_icr_high_destination() {
+        assert_eq!(icr_high(0x0A), 0x0A00_0000);
+        assert_eq!(icr_high(0xFF), 0xFF00_0000);
+        // Only bits 24-31 are used; a wider id is truncated.
+        assert_eq!(icr_high(0x1_23), 0x2300_0000);
+    }
+
+    #[test]
+    fn test_x2apic_icr_fields() {
+        let low = x2apic_icr_low(IPI_VECTOR_HALT);
+        assert_eq!(low & 0xFF, IPI_VECTOR_HALT as u32);
+        assert_eq!((low >> 8) & 0x7, 0);
+        assert_eq!((low >> 11) & 0x1, 0);
+        assert_eq!((low >> 14) & 0x1, 1);
+        assert_eq!((low >> 15) & 0x1, 0);
+        assert_eq!((low >> 18) & 0x3, 0);
+        assert_eq!(x2apic_icr_high(0xDEAD_BEEF), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn test_lvt_timer_value() {
+        assert_eq!(lvt_timer_value(0x40, false, false), 0x40);
+        assert_eq!(lvt_timer_value(0x40, true, false), 0x40 | (1 << 17));
+        assert_eq!(lvt_timer_value(0x40, false, true), 0x40 | (1 << 16));
+        assert_eq!(
+            lvt_timer_value(0x40, true, true),
+            0x40 | (1 << 16) | (1 << 17)
+        );
+        // Delivery mode stays Fixed.
+        assert_eq!((lvt_timer_value(0x40, true, true) >> 8) & 0x7, 0);
+        // The vector is truncated to its low byte.
+        assert_eq!(lvt_timer_value(0xFF, false, false), 0xFF);
+    }
+
+    #[test]
+    fn test_apic_id_from_reg_xapic() {
+        assert_eq!(apic_id_from_reg(ApicMode::XApic, 0x0A00_0000), 0x0A);
+        assert_eq!(apic_id_from_reg(ApicMode::XApic, 0xFF00_0000), 0xFF);
+        // Bits below 24 are ignored in xAPIC mode.
+        assert_eq!(apic_id_from_reg(ApicMode::XApic, 0x0000_00FF), 0);
+    }
+
+    #[test]
+    fn test_apic_id_from_reg_x2apic() {
+        assert_eq!(apic_id_from_reg(ApicMode::X2Apic, 0x1234_5678), 0x1234_5678);
+        assert_eq!(apic_id_from_reg(ApicMode::X2Apic, 0x0000_000A), 0x0A);
+    }
+
+    #[test]
+    fn test_apic_id_from_reg_pic_only() {
+        assert_eq!(apic_id_from_reg(ApicMode::PicOnly, 0xFFFF_FFFF), 0);
+    }
+
+    #[test]
+    fn test_x2apic_msr_offsets() {
+        assert_eq!(x2apic_msr(APIC_ID_OFF), 0x802);
+        assert_eq!(x2apic_msr(APIC_EOI_OFF), 0x80B);
+        assert_eq!(x2apic_msr(APIC_SPURIOUS_OFF), 0x80F);
+        assert_eq!(x2apic_msr(APIC_ICR_LOW_OFF), 0x830);
+        assert_eq!(x2apic_msr(APIC_TIMER_OFF), 0x832);
+        assert_eq!(x2apic_msr(APIC_TIMER_INITCNT_OFF), 0x838);
+        assert_eq!(x2apic_msr(APIC_TIMER_CURRCNT_OFF), 0x839);
+        assert_eq!(x2apic_msr(APIC_TIMER_DIV_OFF), 0x83E);
+    }
+
+    #[test]
+    fn test_calibrate_from_elapsed_scale() {
+        // 100_000 ticks in 10_000 us is 10 ticks per us. A 100 Hz target is
+        // one period per 10_000 us, so the initial count is 100_000.
+        assert_eq!(
+            calibrate_lapic_timer_from_elapsed(100_000, 10_000, 100),
+            100_000
+        );
+        // A 1 kHz target is a tenth of that interval.
+        assert_eq!(
+            calibrate_lapic_timer_from_elapsed(100_000, 10_000, 1_000),
+            10_000
+        );
+    }
+
+    #[test]
+    fn test_calibrate_from_elapsed_zero_guard() {
+        assert_eq!(calibrate_lapic_timer_from_elapsed(100_000, 0, 100), 0);
+        assert_eq!(calibrate_lapic_timer_from_elapsed(100_000, 10_000, 0), 0);
+    }
+
+    #[test]
+    fn test_icr_init_low_fields() {
+        let low = icr_init_low();
+        assert_eq!((low >> 8) & 0x7, ICR_DELIVERY_INIT, "INIT delivery mode");
+        assert_eq!((low >> 15) & 0x1, 1, "level triggered");
+        assert_eq!((low >> 14) & 0x1, 1, "level asserted");
+        assert_eq!((low >> 11) & 0x1, 0, "physical destination");
+        assert_eq!((low >> 18) & 0x3, 0, "no shorthand");
+        assert_eq!(low & 0xFF, 0, "vector is ignored for INIT");
+    }
+
+    #[test]
+    fn test_icr_startup_low_fields() {
+        let low = icr_startup_low(0x08);
+        assert_eq!(
+            (low >> 8) & 0x7,
+            ICR_DELIVERY_STARTUP,
+            "STARTUP delivery mode"
+        );
+        assert_eq!((low >> 15) & 0x1, 0, "edge triggered");
+        assert_eq!((low >> 14) & 0x1, 0, "level not asserted");
+        assert_eq!((low >> 11) & 0x1, 0, "physical destination");
+        assert_eq!((low >> 18) & 0x3, 0, "no shorthand");
+        assert_eq!(low & 0xFF, 0x08, "vector is the page number");
+    }
+
+    #[test]
+    fn test_icr_startup_low_max_page() {
+        // The vector byte holds the page number unchanged and does not spill
+        // into the delivery-mode field.
+        assert_eq!(icr_startup_low(0xFF) & 0xFF, 0xFF);
+        assert_eq!((icr_startup_low(0xFF) >> 8) & 0x7, ICR_DELIVERY_STARTUP);
+    }
+
+    #[test]
+    fn test_x2apic_icr64_packing() {
+        let low = icr_startup_low(0x08);
+        let icr = x2apic_icr64(0x1_2A, low);
+        assert_eq!((icr >> 32) as u32, 0x1_2A, "destination in the high half");
+        assert_eq!(icr as u32, low, "delivery word in the low half");
+
+        let init = x2apic_icr64(0xFFFF_FFFF, icr_init_low());
+        assert_eq!((init >> 32) as u32, 0xFFFF_FFFF);
+        assert_eq!(init as u32, icr_init_low());
     }
 }

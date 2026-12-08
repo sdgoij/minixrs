@@ -21,6 +21,8 @@ use kernel_boot::boot_init;
 use kernel_boot::print_memory_banner;
 #[cfg(not(test))]
 use kernel_boot::serial_write;
+#[cfg(not(test))]
+use kernel_boot::serial_write_u64_dec;
 
 /// Dummy entry point to prevent --gc-sections from discarding all code.
 /// The actual entry is through the multiboot trampoline which jumps
@@ -527,6 +529,79 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
             (*arch_x86_64::idt::IDT.get()).set_handler(6, ud_entry, 0, 0);
             let db_entry = arch_x86_64::asm::exception_db_entry as *const () as u64;
             (*arch_x86_64::idt::IDT.get()).set_handler(1, db_entry, 0, 0);
+
+            // The local APIC is enabled for INIT/SIPI, so an accidental IPI
+            // (0xF1-0xF3) or the spurious vector (0xFF) can be delivered. Point
+            // them at a no-op `iretq` so an uninitialised entry cannot send the
+            // CPU to address 0. SMP-015 installs the real IPI handlers.
+            let ipi_noop = arch_x86_64::asm::ipi_noop_entry as *const () as u64;
+            for vector in [
+                arch_x86_64::apic::IPI_VECTOR_SCHED,
+                arch_x86_64::apic::IPI_VECTOR_HALT,
+                arch_x86_64::apic::IPI_VECTOR_TLB,
+                0xFF,
+            ] {
+                (*arch_x86_64::idt::IDT.get()).set_handler(vector as usize, ipi_noop, 0, 0);
+            }
+        }
+
+        // Bring up any application processors the firmware advertised. The
+        // local APIC is enabled for IPI/INIT/SIPI only; the PIC still delivers
+        // the timer and serial IRQs, so `APIC_ENABLED` stays false. Any failure
+        // falls back to running on the BSP alone rather than hanging.
+        #[cfg(all(target_os = "minix", target_arch = "x86_64"))]
+        {
+            let cap = arch_x86_64::cpulocals::MAX_CPUS.min(kernel::smp::CONFIG_MAX_CPUS);
+            let mut hw_ids = [0u32; 32];
+            let mut ncpus: u32 = 1;
+
+            if unsafe { arch_x86_64::apic::enable_local_apic_for_ipi() } {
+                let bsp_hw = unsafe { arch_x86_64::apic::apic_id() };
+                hw_ids[0] = bsp_hw;
+                let mut extras = 0usize;
+                if let Some(topo) = unsafe { arch_x86_64::acpi::discover() } {
+                    for entry in topo.cpus.iter().take(topo.cpu_count) {
+                        if entry.apic_id == bsp_hw {
+                            continue;
+                        }
+                        if 1 + extras >= cap || 1 + extras >= hw_ids.len() {
+                            break;
+                        }
+                        hw_ids[1 + extras] = entry.apic_id;
+                        extras += 1;
+                    }
+                }
+                if extras == 0 {
+                    serial_write("SMP: ACPI advertised no additional CPUs; running uniprocessor\n");
+                } else {
+                    ncpus = (1 + extras) as u32;
+                }
+            } else {
+                serial_write("SMP: local APIC unavailable; running uniprocessor\n");
+            }
+
+            serial_write("SMP: discovered ");
+            serial_write_u64_dec(ncpus as u64);
+            serial_write(" CPUs\n");
+
+            if unsafe { kernel::smp::smp_init_with(ncpus, 0) }.is_err() {
+                serial_write("SMP: init failed; running uniprocessor\n");
+                ncpus = 1;
+                if unsafe { kernel::smp::smp_init_with(1, 0) }.is_err() {
+                    serial_write("SMP: uniprocessor init failed\n");
+                }
+            }
+
+            let online = kernel_boot::ap_trampoline::start_aps(ncpus, &hw_ids);
+
+            serial_write("SMP: ");
+            serial_write_u64_dec(online as u64);
+            serial_write("/");
+            serial_write_u64_dec(ncpus as u64);
+            serial_write(" CPUs online\n");
+            if online != ncpus {
+                serial_write("SMP: WARNING: not all CPUs came online; continuing on the BSP\n");
+            }
         }
 
         let next_proc = unsafe { boot_init::enqueue_and_start(&boot_cfg, first_proc) };
@@ -586,7 +661,7 @@ unsafe fn drain_uart_input() {
 ///   [6]=r8, [7]=r9, [8]=r10, [9]=r11(=RFLAGS), [10]=r12,
 ///   [11]=r13, [12]=r14, [13]=r15
 ///
-/// The original user RSP is read from the SAVED_USER_RSP static
+/// The original user RSP is read from this CPU's `saved_user_rsp` field
 /// (written by syscall_entry before switching to the kernel stack).
 ///
 /// # Safety
@@ -648,10 +723,10 @@ unsafe fn save_proc_regs(rp: *mut kernel::proc::Proc, saved: *const u64) {
                 core::ptr::write_volatile(frame.as_mut_ptr().add(offset + i), *b);
             }
         }
-        // RSP = SAVED_USER_RSP (written by syscall_entry naked asm
+        // RSP = this CPU's saved_user_rsp (written by syscall_entry naked asm
         // before switching to kernel stack, so it reflects the exact
         // user RSP at the time of syscall).
-        // Use cfg guard: syscall_abi module only exists on target_os = "minix".
+        // Use cfg guard: kernel and host test builds take different arms.
         #[cfg(target_os = "minix")]
         let rsp = arch_x86_64::asm::syscall_abi::saved_user_rsp();
         #[cfg(not(target_os = "minix"))]
@@ -730,11 +805,11 @@ pub unsafe extern "C" fn save_fault_context(frame: *const u64) {
             }
         }
         // Preserve the interrupted syscall's user RSP at p_reg[192]. At
-        // fault time SAVED_USER_RSP is still the faulting process's own
-        // user RSP (no other process has run since its syscall entry);
+        // fault time this CPU's saved_user_rsp is still the faulting process's
+        // own user RSP (no other process has run since its syscall entry);
         // restore()'s kernel-mode resume writes it back before the syscall
-        // exits, because other processes' syscalls overwrite the global
-        // while this process is blocked on the page fault.
+        // exits, because another process's syscall on this CPU overwrites the
+        // field while this process is blocked on the page fault.
         #[cfg(target_os = "minix")]
         let user_rsp = arch_x86_64::asm::syscall_abi::saved_user_rsp();
         #[cfg(not(target_os = "minix"))]

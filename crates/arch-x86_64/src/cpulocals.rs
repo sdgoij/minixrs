@@ -2,8 +2,9 @@
 //!
 //! Provides per-CPU variable storage for the kernel's scheduling, idle,
 //! FPU, and TSC accounting state. Storage is one `CpuLocalVars` per logical
-//! CPU; during milestone M0 every access resolves to logical CPU 0 until the
-//! APIC-id mapping lands in M2.
+//! CPU; on the kernel target each CPU finds its own record through
+//! `IA32_GS_BASE`, set by `init_tss_for_cpu`. The host build resolves every
+//! access to logical CPU 0.
 //!
 //! **x86_64 differences from i386:**
 //! - All pointers are 8 bytes (embedded idle_proc buffer sized accordingly)
@@ -20,8 +21,9 @@ pub const NR_SCHED_QUEUES: usize = 16;
 
 /// Maximum number of logical CPUs with per-CPU storage.
 ///
-/// The bootstrap CPU is logical 0. The hardware-id-to-logical mapping is added
-/// in milestone M2; until then `current_cpu_index` always returns 0.
+/// The bootstrap CPU is logical 0. `init_tss_for_cpu` stamps each CPU's logical
+/// index into its record, and `current_cpu_index` reads it back through the GS
+/// base on the kernel target (and returns 0 on the host).
 pub const MAX_CPUS: usize = 32;
 
 /// Size of the embedded `idle_proc` buffer (must be >= sizeof(Proc)).
@@ -82,6 +84,16 @@ pub struct CpuLocalVars {
     _pad: [u8; 7],
     /// Who owns the FPU on this CPU.
     pub fpu_owner: *mut core::ffi::c_void,
+
+    /// Logical CPU index (0 = BSP), seeded by `init_tss_for_cpu`.
+    pub cpu_index: u32,
+    /// Top of this CPU's ring-0 kernel stack, 16-byte aligned. The naked
+    /// `syscall_entry` loads it as `gs:[offset]` after `swapgs`.
+    pub kernel_stack_top: u64,
+    /// User RSP captured by `syscall_entry` before it switches to the kernel
+    /// stack. Read back when the iretq frame is built and by
+    /// `save_proc_regs`/`save_fault_context` through `saved_user_rsp()`.
+    pub saved_user_rsp: u64,
 }
 
 impl Default for CpuLocalVars {
@@ -102,6 +114,9 @@ impl Default for CpuLocalVars {
             fpu_presence: 0,
             _pad: [0u8; 7],
             fpu_owner: core::ptr::null_mut(),
+            cpu_index: 0,
+            kernel_stack_top: 0,
+            saved_user_rsp: 0,
         }
     }
 }
@@ -383,6 +398,9 @@ impl CpuLocalVarsCell {
             fpu_presence: 0,
             _pad: [0u8; 7],
             fpu_owner: core::ptr::null_mut(),
+            cpu_index: 0,
+            kernel_stack_top: 0,
+            saved_user_rsp: 0,
         }))
     }
     fn get(&self) -> *mut CpuLocalVars {
@@ -398,8 +416,39 @@ static CPU_LOCAL_VARS: [CpuLocalVarsCell; MAX_CPUS] =
 
 /// Logical index of the calling CPU into `CPU_LOCAL_VARS`.
 ///
-/// Milestone M0 always returns 0. Milestone M2 replaces this with the
-/// APIC-id-to-logical mapping once application processors can run code.
+/// On the kernel target the index lives in this CPU's `CpuLocalVars`, reached
+/// through `IA32_GS_BASE` (set by `init_tss_for_cpu`). Before that runs the GS
+/// base is still 0, so early boot resolves to CPU 0 rather than dereferencing
+/// the null base.
+#[cfg(target_os = "minix")]
+pub fn current_cpu_index() -> usize {
+    // SAFETY: `rdmsr` is privileged and this path only runs in ring 0 on the
+    // kernel target.
+    let gs_base = unsafe { crate::asm::rdmsr(crate::cpu_msr::msr::GS_BASE) };
+    if gs_base == 0 {
+        return 0;
+    }
+
+    const CPU_INDEX_OFF: usize = core::mem::offset_of!(CpuLocalVars, cpu_index);
+    let index: u32;
+    // SAFETY: the GS base points at this CPU's `CpuLocalVars` and the offset
+    // names a field inside it, so the load reads owned static storage.
+    unsafe {
+        core::arch::asm!(
+            "mov {index:e}, dword ptr gs:[{off}]",
+            index = out(reg) index,
+            off = const CPU_INDEX_OFF,
+            options(nostack, preserves_flags),
+        );
+    }
+    index as usize
+}
+
+/// Logical index of the calling CPU into `CPU_LOCAL_VARS`.
+///
+/// The host suite pins every access to CPU 0 so unit tests never execute
+/// `rdmsr` or touch a segment register.
+#[cfg(not(target_os = "minix"))]
 pub fn current_cpu_index() -> usize {
     0
 }
@@ -455,6 +504,11 @@ pub unsafe fn init_cpulocals() {
             (*vars)
                 .idle_interrupted
                 .store(0, Ordering::Relaxed);
+            // Seeded later by `init_tss_for_cpu`; clear so a re-init never
+            // inherits a stale index or stack top from a previous boot.
+            (*vars).cpu_index = 0;
+            (*vars).kernel_stack_top = 0;
+            (*vars).saved_user_rsp = 0;
         }
     }
 }
@@ -479,19 +533,41 @@ pub unsafe fn release_fpu(proc: *mut core::ffi::c_void) {
     }
 }
 
+/// Return the current CPU's `proc_ptr`.
+///
+/// Resolves through `cpu_local_vars(current_cpu_index())`, which reads the
+/// GS-backed CPU index on the kernel target and returns 0 on the host.
+///
 /// # Safety
 ///
-/// `CPU_LOCAL_STORAGE` must be initialized.
+/// The returned pointer aliases static storage. Callers must not create
+/// overlapping `&mut` references to the same CPU's variables.
 pub unsafe fn get_cpulocal_proc_ptr() -> *mut core::ffi::c_void {
-    unsafe { CPU_LOCAL_STORAGE.proc_ptr() }
+    // SAFETY: `current_cpu_index` is always in range, so the pointer is valid
+    // (or null only if the index were out of range, which it cannot be).
+    let vars = unsafe { cpu_local_vars(current_cpu_index()) };
+    if vars.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vars` is non-null and points at this CPU's static storage.
+    unsafe { (*vars).proc_ptr }
 }
 
+/// Set the current CPU's `proc_ptr`.
+///
 /// # Safety
 ///
-/// `CPU_LOCAL_STORAGE` must be initialized.
+/// `CPU_LOCAL_STORAGE`/per-CPU storage must be available; callers must not
+/// create overlapping `&mut` references to the same CPU's variables.
 pub unsafe fn set_cpulocal_proc_ptr(p: *mut core::ffi::c_void) {
+    // SAFETY: `current_cpu_index` is always in range, so the pointer is valid.
+    let vars = unsafe { cpu_local_vars(current_cpu_index()) };
+    if vars.is_null() {
+        return;
+    }
+    // SAFETY: `vars` is non-null and points at this CPU's static storage.
     unsafe {
-        CPU_LOCAL_STORAGE.set_proc_ptr(p);
+        (*vars).proc_ptr = p;
     }
 }
 
@@ -516,6 +592,9 @@ mod tests {
         assert_eq!(v.cpu_last_idle, 0);
         assert_eq!(v.fpu_presence, 0);
         assert!(v.fpu_owner.is_null());
+        assert_eq!(v.cpu_index, 0);
+        assert_eq!(v.kernel_stack_top, 0);
+        assert_eq!(v.saved_user_rsp, 0);
     }
 
     #[test]
@@ -800,6 +879,27 @@ mod tests {
     }
 
     #[test]
+    fn test_cpu_index_and_kernel_stack_top_offsets() {
+        // Both fields must live inside the struct so the GS-relative reads in
+        // SMP-013b address real storage rather than past the allocation.
+        assert!(
+            core::mem::offset_of!(CpuLocalVars, cpu_index) < size_of::<CpuLocalVars>(),
+            "cpu_index must be inside CpuLocalVars"
+        );
+        assert!(
+            core::mem::offset_of!(CpuLocalVars, kernel_stack_top) < size_of::<CpuLocalVars>(),
+            "kernel_stack_top must be inside CpuLocalVars"
+        );
+    }
+
+    #[test]
+    fn test_current_cpu_index_zero_on_host() {
+        // Host builds pin the current CPU to 0; the minix branch reads the
+        // GS-backed index instead.
+        assert_eq!(current_cpu_index(), 0);
+    }
+
+    #[test]
     fn test_current_cpu_accessors_use_cpu_zero() {
         unsafe {
             init_cpulocals();
@@ -813,6 +913,36 @@ mod tests {
 
             // Reset for other tests.
             set_cpulocal_proc_ptr(core::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn test_saved_user_rsp_offset_inside_struct() {
+        // The syscall entry addresses this field as `gs:[offset]`, so it must
+        // live inside the struct rather than past the allocation.
+        assert!(
+            core::mem::offset_of!(CpuLocalVars, saved_user_rsp) < size_of::<CpuLocalVars>(),
+            "saved_user_rsp must be inside CpuLocalVars"
+        );
+    }
+
+    #[test]
+    fn test_saved_user_rsp_visible_through_syscall_abi() {
+        unsafe {
+            init_cpulocals();
+            let cpu0 = cpu_local_vars(0);
+            assert!(!cpu0.is_null());
+
+            // The host `saved_user_rsp()` resolves through `cpu_local_vars(0)`,
+            // so a write to CPU 0's field must be visible through it.
+            (*cpu0).saved_user_rsp = 0xDEAD_BEEF_0000_1234;
+            assert_eq!(
+                crate::asm::syscall_abi::saved_user_rsp(),
+                0xDEAD_BEEF_0000_1234
+            );
+
+            // Reset for other tests.
+            (*cpu0).saved_user_rsp = 0;
         }
     }
 }

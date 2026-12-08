@@ -760,6 +760,22 @@ pub unsafe extern "C" fn exception_db_entry() {
     );
 }
 
+/// Sink for an IPI or spurious-APIC vector delivered before the real handlers
+/// exist.
+///
+/// The BSP and the APs enable their local APIC for INIT/SIPI, so an accidental
+/// IPI (0xF1-0xF3) or the spurious vector (0xFF) can arrive. Without an IDT
+/// entry those vectors hold `handler = 0` and the CPU would vector to address
+/// 0, so this stub does nothing but `iretq`. It sends no EOI because nothing in
+/// this milestone sends a real IPI; SMP-015 replaces the 0xF1-0xF3 entries with
+/// the schedule/halt/TLB handlers that do.
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+#[cfg(target_os = "minix")]
+pub unsafe extern "C" fn ipi_noop_entry() {
+    core::arch::naked_asm!("iretq");
+}
+
 /// General protection fault handler.
 ///
 /// Prints the faulting frame, then asks the kernel whether it can be handled:
@@ -964,6 +980,7 @@ pub unsafe extern "C" fn sysretq_to_user(proc_ptr: *const u8) -> ! {
         "mov    rcx, [rdi + 16]",
         "mov    r11, [rdi + 72]",
         "mov    rsp, [rdi + 168]",
+        "swapgs",
         "sysretq",
     );
 }
@@ -1120,31 +1137,68 @@ pub unsafe extern "C" fn restore(proc_ptr: *const u8) -> ! {
     );
 }
 
-// The syscall entry point and handler pointer are only available on the
-// kernel target (x86_64-pc-minix), not on the host build (Windows tests).
-#[cfg(target_os = "minix")]
+// The syscall handler pointer and the per-CPU saved-user-RSP accessor are
+// available on every build so the host suite can read logical CPU 0's record;
+// the naked `syscall_entry` itself is only assembled on the kernel target.
 pub mod syscall_abi {
     use core::sync::atomic::AtomicU64;
+
+    /// Byte offset of `kernel_stack_top` inside `CpuLocalVars`, addressed as
+    /// `gs:[KERNEL_STACK_TOP_OFF]` by the syscall entry.
+    #[cfg(target_os = "minix")]
+    pub(crate) const KERNEL_STACK_TOP_OFF: usize =
+        core::mem::offset_of!(crate::cpulocals::CpuLocalVars, kernel_stack_top);
+
+    /// Byte offset of `saved_user_rsp` inside `CpuLocalVars`, addressed as
+    /// `gs:[SAVED_USER_RSP_OFF]` by the syscall entry and `saved_user_rsp()`.
+    #[cfg(target_os = "minix")]
+    pub(crate) const SAVED_USER_RSP_OFF: usize =
+        core::mem::offset_of!(crate::cpulocals::CpuLocalVars, saved_user_rsp);
 
     /// Global pointer to the syscall C handler.
     #[unsafe(no_mangle)]
     pub static SYSCALL_HANDLER_PTR: AtomicU64 = AtomicU64::new(0);
 
-    /// Kernel stack top for syscall_entry (top of BOOT_KSTACK).
-    /// Written once during `init_tss_for_boot()`, then read-only.
-    #[unsafe(no_mangle)]
-    pub static mut KERNEL_STACK_TOP: u64 = 0;
-
-    /// Saved user RSP during syscall_entry, written by the naked asm
-    /// before switching to the kernel stack.  Read by `save_proc_regs`
-    /// and by the iretq frame builder.  Only valid during the current
-    /// syscall invocation.
-    #[unsafe(no_mangle)]
-    pub static mut SAVED_USER_RSP: u64 = 0;
-
-    /// Read the saved user RSP with a volatile load.
+    /// Read the current CPU's saved user RSP.
+    ///
+    /// Written by `syscall_entry` before it switches to the kernel stack, then
+    /// read when the iretq frame is built and by `save_proc_regs` and
+    /// `save_fault_context`.
+    #[cfg(target_os = "minix")]
     pub fn saved_user_rsp() -> u64 {
-        unsafe { core::ptr::read_volatile(&raw const SAVED_USER_RSP) }
+        // Before `init_tss_for_boot` the GS base is 0, so there is no saved RSP
+        // to read; report 0 instead of dereferencing the null base.
+        // SAFETY: `rdmsr` is privileged and this path only runs in ring 0 on
+        // the kernel target.
+        let gs_base = unsafe { crate::asm::rdmsr(crate::cpu_msr::msr::GS_BASE) };
+        if gs_base == 0 {
+            return 0;
+        }
+        let rsp: u64;
+        // SAFETY: the GS base points at this CPU's `CpuLocalVars` and the
+        // offset names a field inside it, so the load reads owned static
+        // storage.
+        unsafe {
+            core::arch::asm!(
+                "mov {rsp}, qword ptr gs:[{off}]",
+                rsp = out(reg) rsp,
+                off = const SAVED_USER_RSP_OFF,
+                options(nostack, preserves_flags),
+            );
+        }
+        rsp
+    }
+
+    /// Read logical CPU 0's saved user RSP.
+    ///
+    /// The host build never runs `syscall_entry`, so tests read the field that
+    /// the syscall entry would populate on CPU 0.
+    #[cfg(not(target_os = "minix"))]
+    pub fn saved_user_rsp() -> u64 {
+        // SAFETY: CPU 0's storage is a valid static entry and the host test
+        // suite is single-threaded (`RUST_TEST_THREADS = 1`), so no other test
+        // mutates this field concurrently.
+        unsafe { (*crate::cpulocals::cpu_local_vars(0)).saved_user_rsp }
     }
 
     /// Set the syscall handler pointer.
@@ -1175,15 +1229,18 @@ pub mod syscall_abi {
     /// # Safety
     ///
     /// `entry` must point to a valid, writable page table entry.
+    #[cfg(target_os = "minix")]
     #[unsafe(no_mangle)]
     #[unsafe(naked)]
     pub unsafe extern "C" fn syscall_entry() {
         core::arch::naked_asm!(
             "swapgs",
-            // Save user RSP to a static, then switch to kernel stack.
-            // From here until iretq, the user stack is never touched.
-            "mov    [rip + {saved_rsp}], rsp",
-            "mov    rsp, [rip + {kstack_top}]",
+            // `swapgs` made GS this CPU's per-CPU pointer, so both the saved
+            // user RSP and the kernel stack top come from `gs:[offset]` rather
+            // than a global shared by every CPU. From here until iretq, the
+            // user stack is never touched.
+            "mov    qword ptr gs:[{saved_rsp}], rsp",
+            "mov    rsp, qword ptr gs:[{kstack_top}]",
             // Save 15 registers on the kernel stack (incl. rbp — callee-saved).
             "push   rbp",
             "push   r15",
@@ -1241,15 +1298,15 @@ pub mod syscall_abi {
             // RAX = return value (preserved through pop chain).
             // RCX = user RIP, R11 = user RFLAGS.
             "push   0x0013",                    // SS
-            "push   [rip + {saved_rsp}]",       // user RSP
+            "push   qword ptr gs:[{saved_rsp}]", // user RSP
             "push   r11",                       // user RFLAGS
             "push   0x001B",                    // CS
             "push   rcx",                       // user RIP
             "swapgs",
             "iretq",
             ptr = sym SYSCALL_HANDLER_PTR,
-            kstack_top = sym KERNEL_STACK_TOP,
-            saved_rsp = sym SAVED_USER_RSP,
+            kstack_top = const KERNEL_STACK_TOP_OFF,
+            saved_rsp = const SAVED_USER_RSP_OFF,
         );
     }
 }

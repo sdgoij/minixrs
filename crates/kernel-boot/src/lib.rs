@@ -17,6 +17,9 @@ use arch_common::com::{
 
 pub mod boot_init;
 
+#[cfg(all(target_os = "minix", target_arch = "x86_64"))]
+pub mod ap_trampoline;
+
 #[cfg(all(feature = "integration-tests", target_arch = "x86_64"))]
 pub mod test_runner;
 
