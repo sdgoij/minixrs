@@ -156,6 +156,109 @@ unsafe fn is_boot_proc(rp: *const Proc) -> bool {
     }
 }
 
+/// What a scheduler CPU hint should do to a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuPlacement {
+    /// The process stays on its current CPU.
+    Keep,
+    /// Change `p_cpu` only; the process is not linked in any run queue.
+    SetOnly(u32),
+    /// Unlink from the old run queue, change `p_cpu`, and enqueue on the new one.
+    Migrate(u32),
+}
+
+/// Resolve a scheduler's CPU hint (pure; the caller performs the move).
+///
+/// `requested` is the hint from `SYS_SCHEDULE`/`SYS_SCHEDCTL`; `-1` means "no
+/// change". Only a migratable process may leave the BSP, and only for a started
+/// CPU; anything else (a system or boot process, an out-of-range or offline CPU)
+/// falls back to the BSP. `queued` says whether the process is linked in a run
+/// queue, which is what decides between relinking and only setting `p_cpu`.
+pub fn resolve_cpu_hint(
+    requested: i32,
+    current: u32,
+    migratable: bool,
+    cpus: u32,
+    ready: impl Fn(u32) -> bool,
+    queued: bool,
+) -> CpuPlacement {
+    if requested < 0 {
+        return CpuPlacement::Keep;
+    }
+    let want = requested as u32;
+    let target = if migratable && want < cpus && ready(want) {
+        want
+    } else {
+        0
+    };
+    if target == current {
+        CpuPlacement::Keep
+    } else if queued {
+        CpuPlacement::Migrate(target)
+    } else {
+        CpuPlacement::SetOnly(target)
+    }
+}
+
+/// Whether `rp` is linked in a run queue.
+///
+/// A process is linked when it is runnable, or when it is only marked PREEMPTED
+/// (the preempt path deliberately leaves it linked for the next pick). A blocked
+/// process and one out of quantum are dequeued.
+///
+/// # Safety
+///
+/// `rp` must point into the process table.
+unsafe fn in_run_queue(rp: *const Proc) -> bool {
+    unsafe {
+        let rts = (*rp).p_rts_flags.load(Ordering::Relaxed);
+        rts & !RtsFlags::PREEMPTED.bits() == 0
+    }
+}
+
+/// Honour a scheduler CPU hint: validate it and move the process if needed.
+///
+/// Called with the BKL held, because it relinks a run queue when the process is
+/// linked. A blocked process needs only `p_cpu` set; a linked one is unlinked
+/// from its old CPU's queue before `p_cpu` changes, so the queue it came from
+/// stays consistent.
+///
+/// # Safety
+///
+/// `rp` must point into the process table.
+pub unsafe fn apply_cpu_hint(rp: *mut Proc, requested: i32) {
+    unsafe {
+        if rp.is_null() {
+            return;
+        }
+        let placement = resolve_cpu_hint(
+            requested,
+            (*rp).p_cpu,
+            is_migratable(rp),
+            crate::hal::max_cpus() as u32,
+            crate::smp::cpu_is_ready,
+            in_run_queue(rp),
+        );
+        match placement {
+            CpuPlacement::Keep => {}
+            CpuPlacement::SetOnly(cpu) => (*rp).p_cpu = cpu,
+            CpuPlacement::Migrate(cpu) => {
+                // `enqueue` requires a runnable process. A linked process that
+                // is not runnable is only PREEMPTED; clearing that re-enqueues
+                // it the same way the preempt path does.
+                if !(*rp).is_runnable() {
+                    (*rp)
+                        .p_rts_flags
+                        .fetch_and(!RtsFlags::PREEMPTED.bits(), Ordering::Relaxed);
+                }
+                remove_from_queue(rp);
+                (*rp).p_cpu = cpu;
+                enqueue(rp);
+            }
+        }
+    }
+}
+
 /// Whether placement may move work between CPUs.
 ///
 /// Off until the BSP enters user mode: during boot the process layout is
@@ -781,6 +884,128 @@ mod tests {
                 (*rp).p_magic = PMAGIC;
             }
             rp
+        }
+    }
+
+    /// Resolve a hint for a process that is not linked in a run queue.
+    fn resolve_not_queued(
+        requested: i32,
+        current: u32,
+        migratable: bool,
+        cpus: u32,
+        ready: &[u32],
+    ) -> CpuPlacement {
+        resolve_cpu_hint(requested, current, migratable, cpus, |c| ready.contains(&c), false)
+    }
+
+    #[test]
+    fn test_cpu_hint_no_change() {
+        assert_eq!(resolve_not_queued(-1, 0, true, 2, &[0, 1]), CpuPlacement::Keep);
+    }
+
+    #[test]
+    fn test_cpu_hint_sets_a_blocked_process() {
+        assert_eq!(resolve_not_queued(1, 0, true, 2, &[0, 1]), CpuPlacement::SetOnly(1));
+    }
+
+    #[test]
+    fn test_cpu_hint_migrates_a_queued_process() {
+        assert_eq!(
+            resolve_cpu_hint(1, 0, true, 2, |c| c < 2, true),
+            CpuPlacement::Migrate(1)
+        );
+    }
+
+    #[test]
+    fn test_cpu_hint_pins_a_non_migratable_process() {
+        // System and boot processes may not leave the BSP.
+        assert_eq!(resolve_not_queued(1, 0, false, 2, &[0, 1]), CpuPlacement::Keep);
+        // Even if one were somehow off the BSP, a hint pulls it back.
+        assert_eq!(resolve_not_queued(1, 1, false, 2, &[0, 1]), CpuPlacement::SetOnly(0));
+    }
+
+    #[test]
+    fn test_cpu_hint_offline_cpu_falls_back_to_bsp() {
+        // CPU 1 was discovered but is not ready: stay on the BSP.
+        assert_eq!(resolve_not_queued(1, 0, true, 2, &[0]), CpuPlacement::Keep);
+        // A process on CPU 1 that asks for an offline CPU comes back to 0.
+        assert_eq!(resolve_not_queued(3, 1, true, 2, &[0, 1]), CpuPlacement::SetOnly(0));
+    }
+
+    #[test]
+    fn test_cpu_hint_out_of_range_falls_back_to_bsp() {
+        assert_eq!(resolve_not_queued(99, 0, true, 2, &[0, 1]), CpuPlacement::Keep);
+        assert_eq!(resolve_not_queued(99, 1, true, 2, &[0, 1]), CpuPlacement::SetOnly(0));
+    }
+
+    #[test]
+    fn test_apply_cpu_hint_moves_a_runnable_user_process() {
+        unsafe {
+            let _lock = SchedTestLock::acquire();
+            proc_init();
+            clear_run_queues();
+            // Mark CPU 1 ready so the hint is accepted (the simulator has slots
+            // for it but reports one online CPU until this is called).
+            crate::smp::ap_mark_ready(1);
+
+            let rp = make_test_proc(200, 5);
+            // A user-like privilege: not SYS_PROC, so `is_migratable` allows it.
+            let mut privs = crate::r#priv::Priv::default();
+            (*rp).p_priv = &mut privs;
+            enqueue(rp);
+            assert_eq!((*rp).p_cpu, 0);
+
+            apply_cpu_hint(rp, 1);
+            assert_eq!((*rp).p_cpu, 1);
+
+            // It is linked in CPU 1's queue and gone from CPU 0's.
+            let q = (*rp).p_priority as usize;
+            let in_queue = |cpu: u32| {
+                let head = run_q_head_array_for(cpu);
+                let mut cur = (*head)[q];
+                while !cur.is_null() {
+                    if cur == rp {
+                        return true;
+                    }
+                    cur = (*cur).p_nextready;
+                }
+                false
+            };
+            assert!(in_queue(1));
+            assert!(!in_queue(0));
+
+            // Leave the tables as the next test expects them.
+            remove_from_queue(rp);
+            (*rp).p_rts_flags
+                .store(RtsFlags::SLOT_FREE.bits(), Ordering::Relaxed);
+            (*rp).p_priv = core::ptr::null_mut();
+            let _ = crate::smp::smp_init_with(1, 0);
+        }
+    }
+
+    #[test]
+    fn test_apply_cpu_hint_leaves_a_boot_process_on_the_bsp() {
+        unsafe {
+            let _lock = SchedTestLock::acquire();
+            proc_init();
+            clear_run_queues();
+            crate::smp::ap_mark_ready(1);
+
+            let rp = make_test_proc(201, 5);
+            // SYS_PROC, the flag `is_migratable` refuses to move.
+            let mut privs = crate::r#priv::Priv::default();
+            privs.s_flags = crate::r#priv::PrivFlags::SYS_PROC;
+            (*rp).p_priv = &mut privs;
+            enqueue(rp);
+
+            apply_cpu_hint(rp, 1);
+            assert_eq!((*rp).p_cpu, 0);
+
+            remove_from_queue(rp);
+            (*rp).p_rts_flags
+                .store(RtsFlags::SLOT_FREE.bits(), Ordering::Relaxed);
+            (*rp).p_priv = core::ptr::null_mut();
+            let _ = crate::smp::smp_init_with(1, 0);
         }
     }
 

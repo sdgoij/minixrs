@@ -4890,7 +4890,11 @@ pub unsafe fn do_schedule_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZE
 
         let quantum = msg_read_i32(msg, SCHEDULE_QUANTUM_OFF);
         let priority = msg_read_i32(msg, SCHEDULE_PRIORITY_OFF);
-        let _cpu = msg_read_i32(msg, SCHEDULE_CPU_OFF);
+        let cpu = msg_read_i32(msg, SCHEDULE_CPU_OFF);
+
+        // Apply the CPU hint before the priority changes: a linked process is
+        // unlinked under the priority its queue still holds.
+        crate::sched::apply_cpu_hint(p, cpu);
 
         let r = sched_proc(p, priority as i8, quantum);
         if r != OK {
@@ -4941,7 +4945,9 @@ pub unsafe fn do_schedctl_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZE
         if (flags as u32) & arch_common::com::SCHEDCTL_FLAG_KERNEL != 0 {
             let priority = msg_read_i32(msg, SCHEDCTL_PRIORITY_OFF);
             let quantum = msg_read_i32(msg, SCHEDCTL_QUANTUM_OFF);
-            let _cpu = msg_read_i32(msg, SCHEDCTL_CPU_OFF);
+            let cpu = msg_read_i32(msg, SCHEDCTL_CPU_OFF);
+            // Apply the hint before the priority changes (see `do_schedule_handler`).
+            crate::sched::apply_cpu_hint(p, cpu);
             // Kernel becomes scheduler: set priority and quantum,
             // matching C: sched_proc(p, priority, quantum, cpu).
             crate::system::sched_proc(p, priority as i8, quantum);

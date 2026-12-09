@@ -3,11 +3,15 @@
 Status: **M0 through M7 substantive SMP work is complete and committed on
 x86_64, aarch64 and riscv64** (recursive BKL, pull-steal placement, remote TLB
 shootdown, allocator locks, AP local timers). SMP-020c (`sysconf` and procfs CPU
-reporting) is implemented and gated end to end on x86_64 through the `smp-cpus`
-gate; its 2-CPU userspace check is blocked on aarch64/riscv64 because the
-`coreutils` multicall does not run under `-smp 2` there (KNOWN_ISSUES item 99,
-see the progress log), so the SMP-020 umbrella stays open for those arches and
-for SMP-020d (SCHED `pick_cpu`). SMP-017 is closed as
+reporting) is implemented and gated end to end on all three arches through the
+`smp-cpus` gate (KNOWN_ISSUES item 99, the aarch64/riscv64 multicall stall, is
+fixed and the gate is registered in `ARCH_GATES` for every arch). SMP-020d's two
+halves, SCHED `pick_cpu` and the kernel honouring the CPU hint, are implemented,
+host-tested and committed; the PM/SCHED lifecycle that would drive them is a
+deferred sub-project recorded in the progress log, because `sched_init` is
+disabled for a documented boot deadlock and the kernel's pull-steal is the
+active placement authority. The SMP-020 mechanism is complete. SMP-017 is
+closed as
 not needed. The design is in `.notes/smp.md`. This file is the supervisor's
 tracker: chunk IDs, file ownership, dependencies, acceptance, and the progress
 log. An agent owns a chunk's write scope; the supervisor runs the workspace gate
@@ -64,11 +68,11 @@ after each wave.
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | closed: not needed while device IRQs are BSP-pinned (APs wake on the SBI software interrupt) |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
-| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | in progress (SMP-020c gated on x86_64, blocked on aarch64/riscv64; SMP-020d queued) |
+| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | done (mechanism): SMP-020c done on all three arches; SMP-020d policy + kernel honouring done and host-tested. The PM/SCHED lifecycle that would drive a placement hint is a deferred sub-project (see the SMP-020d row and the progress log) |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done on all three arches: the `smp-cpus` gate runs `tools/smoke/smp-cpus.tsv` (`coreutils nproc --all`, whole-line `2`) under `-smp 2` and is registered in `ARCH_GATES` for x86, aarch64 and riscv64. The aarch64/riscv64 half was blocked by KNOWN_ISSUES item 99, an idle CPU holding a torn-down user address space; fixed 2026-12-09 by idling on the boot page table (progress log 2026-12-09) |
-| SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs` | SMP-020c | queued |
+| SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs` | SMP-020c | done (mechanism): `pick_cpu` (per-CPU loads from the SCHED table, `cpu_mask`, started-CPU count from `GET_MACHINE`) and `apply_cpu_hint`/`resolve_cpu_hint` (validate against `cpu_is_ready`, queue-safe migration) are implemented and host-tested. End-to-end placement is a deferred sub-project: PM schedules every forked child with `SYS_SCHEDULE` directly and never talks to SCHED (`sched_init` is disabled for a documented deadlock), so no non-zero hint reaches the kernel. Wiring SCHEDULING_INHERIT on fork and SCHEDULING_STOP on exit on all three arches is the sub-project (see the progress log) |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-030 | M5 | riscv64 AP local timer: each AP arms its own per-hart `stimecmp`; a per-CPU tick counter and a boot self-check prove the tick | `crates/arch-riscv64/src/clint.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/clock.rs`, `crates/xtask/src/gate.rs` | SMP-021 | done |
@@ -723,6 +727,48 @@ interrupts disabled on entry.
   (`cdev_start_next_write`), so a single write reaches the tty contiguously; an
   immediate-send harness split the line 3/8 before and 0/10 after. `cargo xtask
   gate smp-exec` is 5/5 on all three arches and `gate-arches` completes.
+
+- 2026-12-09: SMP-020d policy and kernel honouring landed; end-to-end placement
+  is blocked on the scheduling chain, which is the design question. SCHED's
+  `pick_cpu` now reads the per-CPU process counts from its own table (no stale
+  `CPU_PROC` scalar), takes the started-CPU count from `GET_MACHINE`
+  (`CPU_COUNT`, clamped, with the kernel still validating), builds a `cpu_mask`
+  (BSP-only for a system process or init, every started CPU otherwise), and
+  returns the least-loaded allowed CPU, falling back to the BSP for a
+  uniprocessor or an empty mask. The kernel's `do_schedule_handler` and the
+  kernel-scheduler branch of `do_schedctl_handler` now pass the CPU field to
+  `apply_cpu_hint`: `resolve_cpu_hint` is pure (a non-migratable process or an
+  out-of-range/offline CPU falls back to the BSP), `apply_cpu_hint` unlinks a
+  linked process from its old queue, sets `p_cpu`, and re-enqueues, and only
+  sets `p_cpu` for a blocked one. Host tests cover both halves; the handler test
+  moves a runnable user-privileged proc to CPU 1's queue and leaves a `SYS_PROC`
+  one on the BSP. `crates/servers/src/pm.rs` now sends `cpu = -1` ("keep") when
+  it schedules a forked child, so PM is not a placement authority and a child
+  still inherits its parent's `p_cpu`; naming 0 there would pin every child of a
+  process that reached an AP.
+
+  What is missing is a live caller. PM schedules every forked child with
+  `SYS_SCHEDULE` directly and never sends SCHEDULING_INHERIT, and `sched_init`
+  is disabled with a comment that PM and SCHED at the same priority and the
+  boot SENDREC handshake deadlock. So SCHED's `do_start_scheduling` (the only
+  caller of `pick_cpu`) never runs on a real boot and no non-zero hint reaches
+  the kernel. Reaching "a user process runs on CPU 1 by placement" therefore
+  needs the C design's PM/SCHED lifecycle wired: SCHEDULING_INHERIT per fork
+  (with an inherit-from-init fallback for a parent SCHED has not seen),
+  SCHEDULING_STOP per exit so SCHED's slot table does not leak, and the STOP
+  reply protocol (SCHED replies with SENDREC, so PM must wait for it). That
+  touches every fork and exit on all three arches and revives a handshake the
+  port deliberately disabled, so it is a design decision rather than a
+  mechanical finish, and it is recorded here instead of forced. The alternative
+  is a kernel-side placement when a caller cannot name a CPU, but that puts a
+  second caller on the policy and contradicts "SCHED chooses". Decision
+  (2026-12-09): commit the mechanism now, and take the PM/SCHED lifecycle wiring
+  as a separate sub-project; the kernel's pull-steal remains the active placement
+  authority until then. When that work lands, apply the CPU hint and the priority
+  change together: `apply_cpu_hint` re-enqueues a linked process and a following
+  `sched_proc` changes `p_priority` without relinking, which would leave it in
+  the old queue bucket. That interaction is unreachable while no caller sends a
+  non-zero hint.
 
 ## SMP-014 design note
 

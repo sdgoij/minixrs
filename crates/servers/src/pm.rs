@@ -4240,7 +4240,10 @@ pub unsafe fn handle_vfs_reply(_vfs_ep: i32, msg: &mut Message) {
             sched_msg[8..12].copy_from_slice(&proc_e.to_le_bytes()); // endpoint
             sched_msg[12..16].copy_from_slice(&200i32.to_le_bytes()); // quantum (ticks)
             sched_msg[16..20].copy_from_slice(&(-1i32).to_le_bytes()); // priority: inherited
-            sched_msg[20..24].copy_from_slice(&0i32.to_le_bytes()); // cpu
+            // CPU: -1 ("keep"). PM is not the placement authority: the child inherits the
+            // parent's `p_cpu`, and placement is SCHED's job (`pick_cpu`). Naming a CPU here
+            // would override that and pin every child of a process that reached an AP.
+            sched_msg[20..24].copy_from_slice(&(-1i32).to_le_bytes());
             let sched_result = minix_rt::kernel_call(3, &mut sched_msg);
             if sched_result != 0 {
                 // Scheduling failed — tear down child (matching C).

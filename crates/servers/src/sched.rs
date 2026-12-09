@@ -133,8 +133,15 @@ impl SchedTableRaw {
 
 static SCHED_PROC: SchedTableRaw = SchedTableRaw::new();
 
-/// Per-CPU process count (for load balancing).
-static CPU_PROC: AtomicU32 = AtomicU32::new(0);
+/// CPUs the kernel reported as started, queried once. 0 means "not asked yet".
+///
+/// `pick_cpu` must not iterate `CONFIG_MAX_CPUS` slots as if they were all
+/// real: on a two-CPU boot the rest are offline, and the kernel rejects a
+/// placement there. The count comes from `GET_MACHINE` (the same field
+/// `/proc/cpuinfo` renders) and is only a bound, not a guarantee: the kernel
+/// still validates each chosen CPU with `cpu_is_ready` and falls back to the
+/// BSP, so a discovered-but-failed AP cannot host a process.
+static CPU_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Balance timeout in ticks.
 static BALANCE_TIMEOUT_TICKS: AtomicU32 = AtomicU32::new(0);
@@ -253,10 +260,15 @@ pub unsafe fn do_start_scheduling(
         _ => return Err(EINVAL),
     }
 
+    // Choose the CPU before marking the slot in use so the scan behind
+    // `pick_cpu` does not count this process as load on the BSP. A system
+    // process (or init) is allowed only the BSP; a user process may use any
+    // started CPU, and the kernel validates the result.
+    rmp.cpu_mask = allowed_mask(rmp, cpu_count());
+    pick_cpu(rmp);
     rmp.flags = IN_USE;
 
     // Schedule the process.
-    pick_cpu(rmp);
     unsafe { schedule_process(rmp, SCHEDULE_CHANGE_ALL)? };
 
     Ok(SCHED_PROC_NR)
@@ -316,25 +328,87 @@ pub fn init_scheduling(hz: u32) {
 
 // Internal scheduling helpers
 
-/// Pick the best CPU for a process (simple: CPU 0 for now, SMP deferred).
-fn pick_cpu(rmp: &mut SchedProc) {
-    #[cfg(not(feature = "smp"))]
-    {
-        rmp.cpu = 0;
+/// The CPUs the kernel started, queried from `GET_MACHINE` once.
+///
+/// A count of 1 is the safe answer when the kernel cannot be asked (host
+/// tests) or the machine is uniprocessor.
+fn cpu_count() -> u32 {
+    let cached = CPU_COUNT.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
     }
+    let count = minix_rt::sys_getmachine_processor_count()
+        .unwrap_or(1)
+        .clamp(1, CONFIG_MAX_CPUS as u32);
+    CPU_COUNT.store(count, Ordering::Relaxed);
+    count
+}
 
-    #[cfg(feature = "smp")]
-    {
-        // System processes always run on BSP (CPU 0).
-        if is_system_proc(rmp) {
-            rmp.cpu = 0;
-            return;
+/// Per-CPU counts of the processes SCHED owns, computed from the table.
+///
+/// The table is small and `pick_cpu` runs only when scheduling starts, so a
+/// scan is cheaper than keeping a counter in step with every path that frees a
+/// slot (`do_stop_scheduling`, and a slot reused after a process exits). The
+/// entry being scheduled is not yet marked `IN_USE`, so it is not counted as
+/// load on its own CPU.
+fn cpu_loads() -> [u32; CONFIG_MAX_CPUS] {
+    let mut loads = [0u32; CONFIG_MAX_CPUS];
+    let base = SCHED_PROC.as_ptr();
+    for i in 0..NR_PROCS {
+        let rmp = unsafe { &*base.add(i) };
+        if rmp.flags & IN_USE != 0
+            && let Some(slot) = loads.get_mut(rmp.cpu as usize)
+        {
+            *slot += 1;
         }
-
-        // Simple load balancing: pick the CPU with fewest processes.
-        // For now, always CPU 0 since SMP isn't wired yet.
-        rmp.cpu = 0;
     }
+    loads
+}
+
+/// The CPUs `rmp` may be placed on.
+///
+/// A system process and init are pinned to the BSP; anything else may run on
+/// any CPU the kernel started. A mask with no bit set makes `pick_cpu_with`
+/// fall back to the BSP.
+fn allowed_mask(rmp: &SchedProc, ncpus: u32) -> [u64; CONFIG_MAX_CPUS.div_ceil(64)] {
+    let mut mask = [0u64; CONFIG_MAX_CPUS.div_ceil(64)];
+    if is_system_proc(rmp) || rmp.endpoint == rmp.parent {
+        mask[0] = 1;
+        return mask;
+    }
+    for cpu in 0..ncpus.min(CONFIG_MAX_CPUS as u32) {
+        mask[(cpu / 64) as usize] |= 1u64 << (cpu % 64);
+    }
+    mask
+}
+
+/// Pick the CPU for `rmp` from the per-CPU `loads` (the pure policy).
+///
+/// Returns the least-loaded CPU that `rmp`'s `cpu_mask` allows and `ncpus`
+/// bounds. Ties go to the lowest-numbered CPU, so the BSP is preferred when
+/// nothing else is loaded. A system process, a uniprocessor, or a mask with no
+/// allowed CPU falls back to the BSP (0).
+fn pick_cpu_with(rmp: &SchedProc, loads: &[u32; CONFIG_MAX_CPUS], ncpus: u32) -> u32 {
+    if ncpus <= 1 || is_system_proc(rmp) {
+        return 0;
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for cpu in 0..ncpus.min(CONFIG_MAX_CPUS as u32) {
+        if rmp.cpu_mask[(cpu / 64) as usize] & (1u64 << (cpu % 64)) == 0 {
+            continue;
+        }
+        let load = loads[cpu as usize];
+        if best.is_none_or(|(_, best_load)| load < best_load) {
+            best = Some((cpu, load));
+        }
+    }
+    best.map_or(0, |(cpu, _)| cpu)
+}
+
+/// Pick the best CPU for a process and store it in `rmp.cpu`.
+fn pick_cpu(rmp: &mut SchedProc) {
+    let loads = cpu_loads();
+    rmp.cpu = pick_cpu_with(rmp, &loads, cpu_count());
 }
 
 /// Schedule a process with the kernel (update priority/quantum/CPU).
@@ -866,6 +940,88 @@ mod tests {
         let mut p = SchedProc::default();
         pick_cpu(&mut p);
         assert_eq!(p.cpu, 0);
+    }
+
+    /// A process with `parent`/`endpoint` and the given allowed CPU set.
+    fn proc_on(parent: i32, endpoint: i32, allowed: &[u32]) -> SchedProc {
+        let mut cpu_mask = [0u64; CONFIG_MAX_CPUS.div_ceil(64)];
+        for &cpu in allowed {
+            cpu_mask[(cpu / 64) as usize] |= 1u64 << (cpu % 64);
+        }
+        SchedProc {
+            parent,
+            endpoint,
+            cpu_mask,
+            ..SchedProc::default()
+        }
+    }
+
+    #[test]
+    fn test_pick_cpu_keeps_system_proc_on_bsp() {
+        // A system process (parent RS) gets a BSP-only mask from
+        // `allowed_mask`, and the policy returns the BSP even on a loaded AP.
+        let mut p = proc_on(-4, 10, &[]);
+        p.cpu_mask = allowed_mask(&p, 4);
+        let mut loads = [0u32; CONFIG_MAX_CPUS];
+        loads[1] = 0; // an idle AP must still not take it
+        assert_eq!(pick_cpu_with(&p, &loads, 4), 0);
+    }
+
+    #[test]
+    fn test_pick_cpu_only_allowed_cpus() {
+        // CPU 1 is the least loaded but is not in the mask, so CPU 2 wins.
+        let mut loads = [0u32; CONFIG_MAX_CPUS];
+        loads[1] = 0;
+        loads[2] = 4;
+        let p = proc_on(0, 10, &[2]);
+        assert_eq!(pick_cpu_with(&p, &loads, 3), 2);
+    }
+
+    #[test]
+    fn test_pick_cpu_least_loaded_allowed_cpu() {
+        let mut loads = [0u32; CONFIG_MAX_CPUS];
+        loads[0] = 3;
+        loads[1] = 1;
+        loads[2] = 2;
+        let p = proc_on(0, 10, &[0, 1, 2]);
+        assert_eq!(pick_cpu_with(&p, &loads, 3), 1);
+    }
+
+    #[test]
+    fn test_pick_cpu_ties_go_to_lowest_cpu() {
+        let loads = [0u32; CONFIG_MAX_CPUS];
+        let p = proc_on(0, 10, &[0, 1]);
+        assert_eq!(pick_cpu_with(&p, &loads, 2), 0);
+    }
+
+    #[test]
+    fn test_pick_cpu_empty_mask_falls_back_to_bsp() {
+        let loads = [0u32; CONFIG_MAX_CPUS];
+        let p = SchedProc::default();
+        assert_eq!(pick_cpu_with(&p, &loads, 4), 0);
+    }
+
+    #[test]
+    fn test_pick_cpu_uniprocessor_stays_on_bsp() {
+        let loads = [0u32; CONFIG_MAX_CPUS];
+        let p = proc_on(0, 10, &[0]);
+        assert_eq!(pick_cpu_with(&p, &loads, 1), 0);
+    }
+
+    #[test]
+    fn test_allowed_mask_pins_system_and_init_to_bsp() {
+        let system = proc_on(-4, 10, &[]);
+        assert_eq!(allowed_mask(&system, 4), [0b1]);
+        // init: endpoint == parent is the first-scheduled special case.
+        let init = proc_on(1, 1, &[]);
+        assert_eq!(allowed_mask(&init, 4), [0b1]);
+    }
+
+    #[test]
+    fn test_allowed_mask_user_covers_started_cpus() {
+        let user = proc_on(5, 10, &[]);
+        assert_eq!(allowed_mask(&user, 3), [0b111]);
+        assert_eq!(allowed_mask(&user, 1), [0b1]);
     }
 
     #[test]
