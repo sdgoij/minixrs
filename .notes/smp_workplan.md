@@ -1,11 +1,13 @@
 # smp_workplan.md: implementation tracker for `.notes/smp.md`
 
-Status: **M5 in progress.** M0 to M4 are committed. The schedule-IPI
-handshake that must precede process placement is implemented and gated on
-x86, aarch64 and riscv64; SCHED `pick_cpu` and per-CPU placement follow. The
-design is in `.notes/smp.md`. This file is the supervisor's tracker: chunk IDs,
-file ownership, dependencies, acceptance, and the progress log. An agent owns a
-chunk's write scope; the supervisor runs the workspace gate after each wave.
+Status: **M0 through M7 substantive SMP work is complete and committed on
+x86_64, aarch64 and riscv64** (recursive BKL, pull-steal placement, remote TLB
+shootdown, allocator locks, AP local timers). The one remaining open row is
+SMP-020 (userspace-facing CPU plumbing: `pick_cpu`, `sysconf`, procfs); SMP-017
+is closed as not needed. The design is in `.notes/smp.md`. This file is the
+supervisor's tracker: chunk IDs, file ownership, dependencies, acceptance, and
+the progress log. An agent owns a chunk's write scope; the supervisor runs the
+workspace gate after each wave.
 
 ## Rules for every chunk
 
@@ -43,9 +45,9 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-005 | M0 | Shared ticket `Spinlock` in `arch-common`, x86 wiring | `crates/arch-common/src/spinlock.rs` (new), `crates/arch-common/src/lib.rs`, `crates/arch-x86_64/src/spinlock.rs` | none | done |
 | SMP-006 | M0 | `sched.rs` uses `p_cpu` and indexed accessors; queue-routing test | `crates/kernel/src/sched.rs` | SMP-001..004 | done |
 | SMP-007 | M1 | CPU topology structs, `smp_init` skeleton, one-CPU discovery | `crates/kernel/src/smp.rs` | SMP-006 | done |
-| SMP-008 | M2 | BKL entry/exit placement in the generic entry paths | `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs`, arch entry asm | SMP-007 | queued, moved to M2 with the first real second CPU |
+| SMP-008 | M2 | BKL entry/exit placement in the generic entry paths | `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs`, arch entry asm | SMP-007 | done (superseded by SMP-024/025/026b) |
 | SMP-009 | M1 | Split clock tick into global (BSP) and per-CPU layers | `crates/kernel/src/clock.rs` | SMP-007 | done |
-| SMP-010 | M2 | Idle loop and per-CPU idle proc (generic plus sim) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, `crates/arch-sim/src/hal.rs` | SMP-009 | queued, moved to M2 with the first real second CPU |
+| SMP-010 | M2 | Idle loop and per-CPU idle proc (generic plus sim) | `crates/kernel/src/sched.rs`, `crates/kernel/src/table.rs`, `crates/arch-sim/src/hal.rs` | SMP-009 | done (idle flags + AP halt loop in SMP-027; switchable idle_proc not used) |
 | SMP-011 | M2 | x86 ACPI MADT parser (pure, host-tested) | `crates/arch-x86_64/src/acpi.rs` (new), `crates/arch-x86_64/src/lib.rs` | SMP-007 | done |
 | SMP-012 | M2 | x86 APIC IPI send, LAPIC timer, x2APIC access | `crates/arch-x86_64/src/apic.rs` | SMP-011 | done |
 | SMP-013a | M2 | x86 per-CPU GDT/TSS/IST/kernel stacks and GS base setup | `crates/arch-x86_64/src/lib.rs`, `crates/arch-x86_64/src/cpulocals.rs` | SMP-012 | done |
@@ -55,10 +57,10 @@ chunk's write scope; the supervisor runs the workspace gate after each wave.
 | SMP-014c | M2 | Dynamically allocated AP kernel/IST stacks (restore the pre-SMP static footprint) | `crates/arch-x86_64/src/lib.rs`, `crates/kernel-boot/src/ap_trampoline.rs` | SMP-014b | done |
 | SMP-015 | M3 | riscv DTB CPU enumeration | `crates/arch-common/src/fdt.rs`, `crates/arch-riscv64/src/hal.rs` | SMP-007 | done |
 | SMP-016 | M3 | riscv SBI HSM/IPI, AP entry, per-hart init | `crates/arch-riscv64/src/sbi.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-015 | done |
-| SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | queued |
+| SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | closed: not needed while device IRQs are BSP-pinned (APs wake on the SBI software interrupt) |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
-| SMP-020 | M5 | SCHED `pick_cpu`, RS CPU hints, `sysconf`, procfs | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
+| SMP-020 | M5 | SCHED pick_cpu choosing an allowed CPU, sysconf returning the real online CPU count, and per-CPU procfs (`pick_cpu` currently always returns CPU 0 and `sysconf` returns a hardcoded 1) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
@@ -599,6 +601,13 @@ interrupts disabled on entry.
   config-globals line in `.notes/porting_plan.md`, and corrected the stale
   riscv64 `early_init` comment that still said a non-boot hart parks until SMP
   arrives.
+- 2026-12-08: reconciled the tracker with the landed work. SMP-008 and SMP-010
+  are marked done (SMP-010 notes the idle_proc simplification: the runtime uses
+  `sched_set_cpu_idle`/`sched_cpu_is_idle` and a `hlt`/`wfe`/`wfi` halt loop, and
+  the per-CPU `idle_proc` buffer is not switched to). SMP-017 is closed as not
+  needed while device IRQs stay pinned to the BSP and riscv APs wake on the SBI
+  software interrupt. SMP-020 is the one remaining open row. No row was
+  renumbered.
 
 ## SMP-014 design note
 
@@ -717,6 +726,11 @@ bounded poll reuses the x86 200M-iteration budget; a hart that never acks fails
 the gate on the count rather than hanging the boot.
 
 ## M5 remaining: BKL, idle procs, placement
+
+Historical: the work this section lists has landed, as SMP-024/025/026b (the
+BKL), SMP-027 (the idle flags and the AP schedule loop), SMP-028a/028b
+(placement), and SMP-029 (the `smp-exec` gate). The rest of the section is kept
+as background.
 
 The IPI foundation is done on all three arches, but the APs still only acknowledge
 a schedule IPI; no user process runs on them yet. The gating facts measured on
