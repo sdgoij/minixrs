@@ -252,6 +252,10 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
     unsafe {
         kernel::hal::bkl_enter();
     }
+    // Whether TTBR0 already holds the boot page table. Set when this CPU first
+    // goes idle, so the write (and its broadcast `tlbi`) happens once and not
+    // once per timer tick while the CPU stays idle.
+    let mut on_boot = false;
     loop {
         match unsafe { kernel::sched::pick_next_or_steal() } {
             Some(next) => {
@@ -265,6 +269,20 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
             None => {
                 let me = unsafe { kernel::smp::cpu_id() };
                 unsafe {
+                    // An idle CPU must not keep a user address space in TTBR0.
+                    // The process this CPU last ran can exit while it sleeps,
+                    // and VM then frees and reuses its page tables; the next
+                    // tick would fetch the exception vector through a
+                    // live-but-emptied TTBR0 and livelock at EL1 with no vector
+                    // to enter (KNOWN_ISSUES item 99). The boot page table maps
+                    // every kernel address and is never freed.
+                    if !on_boot {
+                        let boot = kernel::hal::boot_cr3();
+                        if boot != 0 {
+                            kernel::hal::write_cr3(boot);
+                        }
+                        on_boot = true;
+                    }
                     kernel::hal::sched_set_cpu_idle(me, true);
                     kernel::hal::bkl_release_all();
                     // Unmask IRQ (leave FIQ/SError masked) only while waiting;
@@ -699,6 +717,18 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                 // Do NOT notify PM here: that self-wakeup makes PM spin on
                 // notifications (GETKSIG) while real IPC messages — such as
                 // PM_FORK — sit undelivered, livelocking the system.
+                //
+                // Leave the caller's address space before sleeping: the caller
+                // can be torn down (VM frees its page tables) while this CPU is
+                // halted, and the next tick would then fetch the exception
+                // vector through a live-but-emptied TTBR0 and livelock at EL1
+                // (KNOWN_ISSUES item 99). The boot page table maps every kernel
+                // address and is never freed; picking a process below loads its
+                // CR3 before the eret.
+                let boot = kernel::hal::boot_cr3();
+                if boot != 0 {
+                    unsafe { kernel::hal::write_cr3(boot) };
+                }
                 let me = unsafe { kernel::smp::cpu_id() };
                 loop {
                     // Drop the BKL while sleeping so another CPU can enter the

@@ -67,7 +67,7 @@ after each wave.
 | SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | in progress (SMP-020c gated on x86_64, blocked on aarch64/riscv64; SMP-020d queued) |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
-| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done on x86_64: the x86-only `smp-cpus` gate runs `tools/smoke/smp-cpus.tsv` (`coreutils nproc --all`, whole-line `2`) under `-smp 2`; blocked on aarch64/riscv64, where the multicall does not run under `-smp 2` (KNOWN_ISSUES item 99, progress log 2026-12-09) |
+| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done on all three arches: the `smp-cpus` gate runs `tools/smoke/smp-cpus.tsv` (`coreutils nproc --all`, whole-line `2`) under `-smp 2` and is registered in `ARCH_GATES` for x86, aarch64 and riscv64. The aarch64/riscv64 half was blocked by KNOWN_ISSUES item 99, an idle CPU holding a torn-down user address space; fixed 2026-12-09 by idling on the boot page table (progress log 2026-12-09) |
 | SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs` | SMP-020c | queued |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
@@ -681,6 +681,48 @@ interrupts disabled on entry.
   run it on aarch64 or riscv64. SMP-020c is therefore claimed on x86_64 only; the
   aarch64 and riscv64 halves stay open, blocked by KNOWN_ISSUES item 99, and
   SMP-020d remains queued.
+
+- 2026-12-09: fixed KNOWN_ISSUES item 99 and widened `smp-cpus` to all three arches.
+  The stall was an idle CPU holding a torn-down user address space: an AP that
+  found nothing to run slept with TTBR0 (aarch64) or SATP (riscv64) still pointing
+  at the process it last ran. When that process exits, VM frees and recycles its
+  page tables; reusing the recycled root zeroes it, so the next timer tick cannot
+  fetch the exception vector. QEMU's `-d int` on aarch64 showed 2.3 million
+  prefetch aborts at the EL1 sync vector (ESR `0x21/0x86000005`, translation fault
+  level 1, FAR `0x4001ba00`), all entered from the idle loop's `wfi` at kernel PC
+  `0x400004e8`; riscv64 printed `!PF 0x80201086 0x80201086`. The ~6 MiB multicall
+  only correlated with the size of its exec: a large exec allocates enough frames
+  to recycle and zero the dead child's page tables before the AP's next tick, so
+  it lost the race a small `hello` exec usually won. The fix idles on the kernel
+  boot page table before sleeping and lets the pick path load the resumed process
+  CR3/satp: see the idle branches of `aarch64_post_syscall` and `ap_main`
+  (`crates/kernel-boot/src/aarch64.rs`) and the same two in
+  `crates/kernel-boot/src/riscv64.rs`; the AP-main loops switch once per idle
+  period so a tick does not broadcast a TLB flush. `hangdump` now reads `rip`/`rsp`
+  through the per-arch HAL accessors instead of x86's offsets 160/168. The scenario
+  that reproduced the wedge is `/bin/smptest` then `coreutils nproc --all` under
+  `-smp 2`; the pre-fix riscv64 build stalls on it and the fixed build passes 3/3,
+  aarch64 passes 5/5. `smp-cpus` is now `ALL` and listed in `ARCH_GATES` for
+  aarch64 and riscv64 as well as x86.
+
+- 2026-12-09: made the item-99 gate non-vacuous and fixed the console-write
+  serialization the widened gate exposed. `coreutils nproc --all` alone passes
+  even without the idle fix, so `tools/smoke/smp-cpus.tsv` now runs `/bin/smptest`
+  first: it leaves a dead child address space on the idle AP, and the ~6 MiB
+  multicall exec recycles and zeroes it. With only the idle-table switch reverted,
+  aarch64 and riscv64 both stop at step 2 (`did not answer: sent 'coreutils nproc
+  --all', expected the line '2'`); with the fix both pass. `smp-ipc` also forks and
+  exits workers but does not reproduce it. The gate also flaked on x86 and aarch64
+  because a console `write()` was not atomic: VFS delivers a tty write as 8-byte
+  inline `CDEV_WRITE`s and async-sends them, so two writers' chunks interleaved and
+  the tty started each chunk on a new line, splitting `smptest`'s line when
+  `session: started` / `wlpanel: ready` printed during it. Capturing QEMU's stdout
+  and stderr separately ruled out the harness's two reader threads (stderr was 0
+  bytes every run) and put the split on the guest's single serial stream. VFS now
+  allows one write per line to have chunks in flight and queues the rest
+  (`cdev_start_next_write`), so a single write reaches the tty contiguously; an
+  immediate-send harness split the line 3/8 before and 0/10 after. `cargo xtask
+  gate smp-exec` is 5/5 on all three arches and `gate-arches` completes.
 
 ## SMP-014 design note
 

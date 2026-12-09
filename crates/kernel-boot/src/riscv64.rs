@@ -159,6 +159,10 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
     unsafe {
         kernel::hal::bkl_enter();
     }
+    // Whether SATP already holds the boot page table. Set when this hart first
+    // goes idle, so the write (and its `sfence.vma`) happens once and not once
+    // per timer tick while the hart stays idle.
+    let mut on_boot = false;
     loop {
         match unsafe { kernel::sched::pick_next_or_steal() } {
             Some(next) => unsafe {
@@ -170,6 +174,20 @@ extern "C" fn ap_main(hart: u64, logical: u64) -> ! {
             None => {
                 let me = unsafe { kernel::smp::cpu_id() };
                 unsafe {
+                    // An idle hart must not keep a user address space in SATP.
+                    // The process this hart last ran can exit while it sleeps,
+                    // and VM then frees and reuses its page tables; the next
+                    // tick would fault on the trap vector through a
+                    // live-but-emptied SATP and loop in the trap handler
+                    // (KNOWN_ISSUES item 99). The boot page table maps every
+                    // kernel address and is never freed.
+                    if !on_boot {
+                        let boot = kernel::hal::boot_cr3();
+                        if boot != 0 {
+                            kernel::hal::write_cr3(boot);
+                        }
+                        on_boot = true;
+                    }
                     kernel::hal::sched_set_cpu_idle(me, true);
                     kernel::hal::bkl_release_all();
                     // SIE is on here (this hart enabled it above and
@@ -616,6 +634,18 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
                     // that self-wakeup makes PM spin on GETKSIG notifications
                     // while real IPC messages (e.g. VFS_PM_FORK_REPLY) sit
                     // undelivered, livelocking the system.
+                    //
+                    // Leave the caller's address space before sleeping: the
+                    // caller can be torn down (VM frees its page tables) while
+                    // this hart is halted, and the next tick would then fault on
+                    // the trap vector through a live-but-emptied SATP and loop
+                    // in the trap handler (KNOWN_ISSUES item 99). The boot page
+                    // table maps every kernel address and is never freed;
+                    // picking a process below loads its CR3 before the sret.
+                    let boot = kernel::hal::boot_cr3();
+                    if boot != 0 {
+                        unsafe { kernel::hal::write_cr3(boot) };
+                    }
                     let me = unsafe { kernel::smp::cpu_id() };
                     loop {
                         // Drop the BKL while sleeping so another CPU can enter

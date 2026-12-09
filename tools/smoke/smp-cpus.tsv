@@ -1,4 +1,4 @@
-# The SMP CPU-count scenario, driven by `cargo xtask gate smp-cpus --arch x86`.
+# The SMP CPU-count scenario, driven by `cargo xtask gate smp-cpus --arch <arch>`.
 #
 # `nproc --all` calls `libc::sysconf(_SC_NPROCESSORS_CONF)`, whose minix
 # implementation reads `/proc/cpuinfo` (one `processor` block per started CPU,
@@ -7,4 +7,18 @@
 # single-CPU `coreutils-minix` scenario asserts `1` for the same command, and
 # under `-smp 1` this step would also answer `1`. A whole-line `2` also rejects
 # the `1` a failed read would fall back to.
+#
+# The multicall is ~6 MiB of file-backed text, so its exec asks VM for many
+# pages at once. On aarch64 and riscv64 that used to wedge an idle CPU holding a
+# torn-down user address space in TTBR0/SATP (KNOWN_ISSUES item 99); the fix
+# idles on the kernel page table, so this step now runs on all three arches.
+#
+# `/bin/smptest` is the precondition that makes the item-99 path reachable: its
+# two CPU-bound children leave a dead process address space in the idle AP's
+# TTBR0/SATP. The ~6 MiB `coreutils` exec that follows allocates and zeroes
+# enough recycled frames to empty that live page table, which is what wedged the
+# AP. Without the smptest step `coreutils nproc --all` passes even with the fix
+# reverted (the shell's address space it would idle on stays alive), so the
+# multicall alone does not reproduce item 99; the two steps together do.
+/bin/smptest	smptest: both children advanced counter=10000000
 coreutils nproc --all	2

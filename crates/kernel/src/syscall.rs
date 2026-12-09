@@ -417,21 +417,17 @@ pub unsafe fn sys_hang_dump_handler(_caller: *mut crate::proc::Proc, _args: &[u6
             }
         }
 
-        // x86_64 TrapFrame layout: rip @ 160, rsp @ 168 (other arches save
-        // the same fields at the same byte offsets in their own p_reg).
+        // The pc/sp offsets are arch-specific (aarch64 ELR_EL1@256, SP_EL0@248;
+        // riscv64 sepc@0; x86 rip@160), so read them through the HAL accessors
+        // rather than a hardcoded offset: reading x86's slots on the other arches
+        // reports a saved general register as the pc.
         fn frame_rip(rp: *const crate::proc::Proc) -> u64 {
-            // SAFETY: `rp` is a live Proc; p_reg is a plain byte array.
-            unsafe {
-                let p = &(*(rp)).p_reg;
-                u64::from_ne_bytes(p[160..168].try_into().unwrap_or([0; 8]))
-            }
+            // SAFETY: `rp` is a live Proc; `p_reg` is the arch's trap frame.
+            unsafe { crate::hal::read_frame_ip(&(*rp).p_reg) }
         }
         fn frame_rsp(rp: *const crate::proc::Proc) -> u64 {
-            // SAFETY: `rp` is a live Proc; p_reg is a plain byte array.
-            unsafe {
-                let p = &(*(rp)).p_reg;
-                u64::from_ne_bytes(p[168..176].try_into().unwrap_or([0; 8]))
-            }
+            // SAFETY: `rp` is a live Proc; `p_reg` is the arch's trap frame.
+            unsafe { crate::hal::read_frame_sp(&(*rp).p_reg) }
         }
 
         puts(b"--- hangdump ---\n");

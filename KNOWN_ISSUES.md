@@ -207,22 +207,6 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     `BOOT_BINS`; the recipe now requests 8192 blocks like aarch64, but the builder still has no
     out-of-space check. (`crates/boot-image/src/minixfs.rs`, `Justfile`)
 
-99. **On aarch64 and riscv64 the `coreutils` multicall does not run under `-smp 2` (found
-    2026-12-09, not root-caused).** Under `-smp 2` on both arches the guest echoes a
-    `/bin/coreutils` command and then prints no output and no prompt until the gate's deadline
-    (more than 120 s). This is not the `sysconf` read that `nproc --all` performs: it happens the
-    same way for `coreutils uname -n`, which reads no `/proc`. The small boot binaries
-    `/bin/smptest` and `/bin/smpipc` do run under `-smp 2` on both arches, and the multicall runs
-    at one CPU on all three arches (`tools/smoke/coreutils-minix.tsv`), so the suspect is the
-    multicall's launch under an AP, not the IPC or `sysconf` path on its own. The ~6 MiB static
-    binary reaches `main` through `coreutils/src/bin/coreutils.rs`, on a CPU that entered
-    userspace from the AP loop that prints `SMP: AP user entry`
-    (`crates/kernel-boot/src/aarch64.rs`, `crates/kernel-boot/src/riscv64.rs`). Not root-caused:
-    no measurement yet separates the exec pre-fault, the address-space switch, or a block on a
-    resource from the AP's first user process here. It blocks extending the 2-CPU userspace CPU
-    count check past x86: `smp-cpus` (`tools/smoke/smp-cpus.tsv`, `crates/xtask/src/gate.rs`) runs
-    on x86_64 only for this reason, and should be widened once the launch path is fixed.
-
 ---
 
 ## RISC-V (`[riscv]`)
@@ -3218,6 +3202,50 @@ user-execution stall it masked, are under `# Resolved issues`.
     disk: `cp`/`install` reported `Input/output error`, `df -h /` showed `16M 16M 0 100%`, and the
     `chroot` step after it had no binary to exec. `build-riscv64` now passes
     `MINIXFS_BLOCKS=8192` like aarch64. (`Justfile`, `crates/boot-image/src/minixfs.rs`)
+
+99. **~~On aarch64 and riscv64 the `coreutils` multicall did not run under `-smp 2`~~**: FIXED
+    (2026-12-09). The failure was an **idle CPU holding a torn-down user address space**, not the
+    multicall. An AP that found nothing to run released the BKL and slept with TTBR0 (aarch64) /
+    SATP (riscv64) still pointing at the process it last ran. When that process exits, VM frees and
+    recycles its page tables, and zeroing the recycled root empties the CPU's live TTBR0/SATP. The
+    next timer tick then cannot fetch the exception vector: aarch64 took 2.3 million prefetch
+    aborts at the EL1 sync vector (`ESR 0x21/0x86000005`, translation fault level 1, `FAR =
+    0x4001ba00`) with interrupts masked, and riscv64 printed `!PF 0x80201086 0x80201086` (a
+    kernel-address fetch fault). The multicall only correlated with the size of its exec: a ~6 MiB
+    exec allocates many frames, so it recycles and zeroes the dead child's page tables before the
+    AP's next tick, whereas a small `hello` exec usually wins the race. That is why the failure
+    looked binary-size-specific and was intermittent.
+
+    The fix makes an idle CPU run on the kernel's boot page table (which maps every kernel address
+    and is never freed) before it sleeps, and lets the process-pick path load the resumed
+    process's CR3/satp; see the idle branches of `aarch64_post_syscall` and `ap_main` in
+    `crates/kernel-boot/src/aarch64.rs`, and the same two in `crates/kernel-boot/src/riscv64.rs`.
+    The AP-main loops switch once (a per-loop flag) so an idle tick does not broadcast a TLB flush
+    every time. `hangdump`'s `rip`/`rsp` now come from the per-arch `hal::read_frame_ip` /
+    `read_frame_sp`; the old hardcoded x86 offsets (160/168) reported a saved general register as
+    the pc on aarch64/riscv64, which is why earlier captures of item 99 read as nonsense
+    (`crates/kernel/src/syscall.rs`).
+
+    `smp-cpus` is now registered on all three arches (`ALL` + `ARCH_GATES`), and
+    `tools/smoke/smp-cpus.tsv` runs `/bin/smptest` before `coreutils nproc --all`. The smptest
+    step is the precondition: it leaves a dead child's address space on an idle AP, and the ~6 MiB
+    multicall exec is what recycles and zeroes it. The multicall alone does not reproduce item 99,
+    so without the step the widened gate would be vacuous. Measured with only the idle-table
+    switch reverted: aarch64 and riscv64 both stop at the `coreutils` step (`!! step 2: did not
+    answer: sent 'coreutils nproc --all', expected the line '2'`), and with the fix they pass;
+    `smp-ipc`, which also forks and exits workers, does not reproduce it (3/3 green either way).
+    (`tools/smoke/smp-cpus.tsv`, `crates/xtask/src/gate.rs`)
+
+    Widening the gate exposed a second, independent defect: a console `write()` was not atomic.
+    VFS delivers a character-device write to the tty in 8-byte inline `CDEV_WRITE`s and
+    async-sends them, so two writers' chunks interleaved and the tty started each interleaved
+    chunk on a new line, splitting a program's line mid-word (this is what made `smp-exec`'s
+    whole-line assertion flake under late boot output). VFS now lets only one write per line have
+    chunks in flight and queues the rest (`crates/servers/src/vfs/device.rs`,
+    `cdev_start_next_write`), so one `write()` reaches the tty contiguously. The capture that
+    separated this from a harness race: QEMU's stderr carried zero bytes on every run, so the
+    split was on the guest's single serial stream, not the host's two reader threads; an
+    immediate-send harness split the line in 3 of 8 runs before the fix and 0 of 10 after.
 
 ---
 

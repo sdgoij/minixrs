@@ -62,6 +62,10 @@ struct CdevWait {
     count: u64,
     done: u64,
     grant: i32,
+    /// Whether this write has handed its first chunk to the driver. A write is
+    /// queued (inserted but not started) while another write to the same line is
+    /// still in flight; see [`cdev_start_next_write`].
+    started: bool,
 }
 
 impl CdevWait {
@@ -77,6 +81,7 @@ impl CdevWait {
             count: 0,
             done: 0,
             grant: GRANT_INVALID,
+            started: false,
         }
     }
 }
@@ -159,10 +164,12 @@ unsafe fn cdev_reply_send(ep: i32, status: i32) {
 /// Send `w`'s next inline write chunk, or answer it when every byte is out.
 /// Drives both the first chunk and each reply-driven continuation.
 unsafe fn cdev_write_chunk(w: &mut CdevWait) -> i32 {
+    let minor = w.minor;
     if w.done >= w.count {
         let (ep, n) = (w.ep, w.done as i32);
         unsafe { cdev_free(w) };
         unsafe { cdev_reply_send(ep, n) };
+        unsafe { cdev_start_next_write(minor) };
         return 0;
     }
     let chunk = ((w.count - w.done) as usize).min(INLINE_WRITE_MAX);
@@ -187,14 +194,36 @@ unsafe fn cdev_write_chunk(w: &mut CdevWait) -> i32 {
         let ep = w.ep;
         unsafe { cdev_free(w) };
         unsafe { cdev_reply_send(ep, if done > 0 { done } else { copy_r }) };
+        unsafe { cdev_start_next_write(minor) };
         return 0;
     }
     if !unsafe { cdev_asynsend(w.driver, &msg) } {
         let ep = w.ep;
         unsafe { cdev_free(w) };
         unsafe { cdev_reply_send(ep, if done > 0 { done } else { EIO }) };
+        unsafe { cdev_start_next_write(minor) };
     }
     0
+}
+
+/// Start the next write queued on `minor`, if any.
+///
+/// A console write reaches the tty in 8-byte inline chunks, and VFS sends each
+/// chunk as its own `CDEV_WRITE`. Allowing a second writer's chunks in between
+/// splits the first write across the console (the tty starts each interleaved
+/// chunk on a fresh line), so only one write per line has chunks in flight; the
+/// rest wait here and are started when the active one finishes. Without this a
+/// single `write()` is not atomic and a program's line can be torn apart by
+/// another program's output (the `smp-exec` boot-output interleave).
+unsafe fn cdev_start_next_write(minor: i32) {
+    for i in 0..MAX_CDEV_WAITS {
+        let w = unsafe { cdev_wait_slot(i) };
+        if !w.fp.is_null() && w.kind == CDEV_W_WRITE && w.minor == minor && !w.started {
+            w.started = true;
+            unsafe { cdev_write_chunk(w) };
+            return;
+        }
+    }
 }
 
 /// Complete the request whose caller endpoint is `m_in`'s reply `id`.
@@ -241,10 +270,10 @@ unsafe fn cdev_io_reply(m_in: &[u8; 64]) -> i32 {
         }
         CDEV_W_WRITE => {
             if status < 0 {
-                let ep = w.ep;
-                let done = w.done as i32;
+                let (ep, done, minor) = (w.ep, w.done as i32, w.minor);
                 unsafe { cdev_free(w) };
                 unsafe { cdev_reply_send(ep, if done > 0 { done } else { status }) };
+                unsafe { cdev_start_next_write(minor) };
             } else {
                 w.done += status as u64;
                 unsafe { cdev_write_chunk(w) };
@@ -508,12 +537,28 @@ pub fn cdev_io(op: i32, dev: u32, proc_e: i32, buf: u64, pos: i64, bytes: u64, _
                 count: bytes,
                 done: 0,
                 grant: GRANT_INVALID,
+                started: false,
             })
         }) else {
             return EAGAIN;
         };
         let w = unsafe { cdev_wait_slot(i) };
-        unsafe { cdev_write_chunk(w) };
+        // A console line reaches the tty in 8-byte chunks, one CDEV_WRITE each.
+        // If a write to this line is already in flight, leave this one queued so
+        // the two writers' chunks cannot interleave and split a line; the active
+        // write starts it when it finishes. This makes one write() contiguous to
+        // the tty (see `cdev_start_next_write`).
+        let busy = (0..MAX_CDEV_WAITS).any(|j| {
+            let other = unsafe { cdev_wait_slot(j) };
+            !other.fp.is_null()
+                && other.kind == CDEV_W_WRITE
+                && other.minor == minor
+                && other.started
+        });
+        if !busy {
+            w.started = true;
+            unsafe { cdev_write_chunk(w) };
+        }
         return SUSPEND;
     }
 
@@ -590,6 +635,7 @@ pub fn cdev_io(op: i32, dev: u32, proc_e: i32, buf: u64, pos: i64, bytes: u64, _
                 count: want as u64,
                 done: 0,
                 grant: GRANT_INVALID,
+                started: false,
             })
         }) else {
             return EAGAIN;
@@ -680,6 +726,7 @@ pub fn cdev_io(op: i32, dev: u32, proc_e: i32, buf: u64, pos: i64, bytes: u64, _
             count: 0,
             done: 0,
             grant,
+            started: false,
         })
     }) else {
         if grant != GRANT_INVALID {
