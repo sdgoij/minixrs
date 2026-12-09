@@ -11,7 +11,9 @@
 # a pass. `hz` is `/proc/hz`, a positive decimal from the kernel clock (`SYS_TIMES`).
 # `uptime` is `/proc/uptime`, `<seconds>.<hundredths>`, which is C's `%ld.%02ld`
 # `load` is `/proc/loadavg`, three `%ld.%02ld` figures the kernel's
-# `GET_LOADINFO` supplies. `dir` is `/proc` itself resolving to a directory through the
+# `GET_LOADINFO` supplies. `cpu` is `/proc/cpuinfo`, one `processor` block on this
+# single-CPU gate, which is the fs server's `GET_MACHINE` reply rendered. `dir` is
+# `/proc` itself resolving to a directory through the
 # root listing, read with `getdents` the way `ls` reads it: `hz`,
 # `uptime`, `loadavg` and one directory per live process, each exactly once. That is
 # the claim a listing bug broke (every PID directory was invisible and the first static
@@ -29,4 +31,4 @@
 # The same line holds on all three arches because none of the claims is a number the
 # arch chooses: the files are parsed, not compared, the listing is checked for shape
 # rather than contents, and the refusals are errnos.
-/bin/procfsprobe	procfs: hz=ok uptime=ok load=ok dir=ok list=ok self=ok exe=ok name=ok gone=err 2
+/bin/procfsprobe	procfs: hz=ok uptime=ok load=ok cpu=ok dir=ok list=ok self=ok exe=ok name=ok gone=err 2

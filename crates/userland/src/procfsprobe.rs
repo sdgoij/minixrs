@@ -104,7 +104,7 @@ fn parse_pid(name: &[u8]) -> Option<i32> {
 }
 
 /// What one listing of `/proc`'s root has to look like: `hz`, `uptime`, `loadavg`,
-/// `self`, and one directory per live process, each exactly once.
+/// `cpuinfo`, `self`, and one directory per live process, each exactly once.
 ///
 /// The failure this catches is a listing that repeats an ordinary entry once per
 /// indexed slot (the `indexed` range read as ordinary children) or never yields the
@@ -114,6 +114,7 @@ struct Listing {
     hz: u32,
     uptime: u32,
     loadavg: u32,
+    cpuinfo: u32,
     self_link: u32,
     pids: usize,
     pid_values: [i32; 64],
@@ -126,6 +127,7 @@ impl Listing {
             hz: 0,
             uptime: 0,
             loadavg: 0,
+            cpuinfo: 0,
             self_link: 0,
             pids: 0,
             pid_values: [0; 64],
@@ -139,6 +141,7 @@ impl Listing {
             b"hz" => self.hz += 1,
             b"uptime" => self.uptime += 1,
             b"loadavg" => self.loadavg += 1,
+            b"cpuinfo" => self.cpuinfo += 1,
             b"self" => self.self_link += 1,
             _ => match parse_pid(name) {
                 Some(pid) if self.pids < self.pid_values.len() => {
@@ -160,6 +163,7 @@ impl Listing {
         self.hz == 1
             && self.uptime == 1
             && self.loadavg == 1
+            && self.cpuinfo == 1
             && self.self_link == 1
             && self.pids >= 1
             && self.unexpected == 0
@@ -281,6 +285,14 @@ pub fn procfsprobe(_args: &[&str]) -> i32 {
     let hz = read_and(b"/proc/hz", |b| parse_decimal(b).is_some_and(|v| v > 0));
     let uptime = read_and(b"/proc/uptime", is_uptime);
     let load = read_and(b"/proc/loadavg", is_loadavg);
+    // This gate boots one CPU, so `/proc/cpuinfo` must carry exactly one
+    // `processor` block. It is the fs server's `GET_MACHINE` reply rendered.
+    let cpu = read_and(b"/proc/cpuinfo", |b| {
+        b.split(|&x| x == b'\n')
+            .filter(|l| l.starts_with(b"processor"))
+            .count()
+            == 1
+    });
 
     // `/proc` itself resolves through the mount, so its mode is the mount point's.
     let dir = match minix_std::fs::stat_bytes(b"/proc") {
@@ -329,7 +341,7 @@ pub fn procfsprobe(_args: &[&str]) -> i32 {
         );
     }
 
-    let mut line = [0u8; 96];
+    let mut line = [0u8; 128];
     let mut at = 0;
     append(&mut line, &mut at, b"procfs: ");
     verdict(&mut line, &mut at, b"hz", hz);
@@ -337,6 +349,8 @@ pub fn procfsprobe(_args: &[&str]) -> i32 {
     verdict(&mut line, &mut at, b"uptime", uptime);
     append(&mut line, &mut at, b" ");
     verdict(&mut line, &mut at, b"load", load);
+    append(&mut line, &mut at, b" ");
+    verdict(&mut line, &mut at, b"cpu", cpu);
     append(&mut line, &mut at, b" ");
     verdict(&mut line, &mut at, b"dir", dir);
     append(&mut line, &mut at, b" ");
@@ -350,7 +364,7 @@ pub fn procfsprobe(_args: &[&str]) -> i32 {
     append(&mut line, &mut at, b" gone=err 2\n");
     write_out(&line[..at]);
 
-    if hz && uptime && load && dir && list && self_ok && exe_ok && name_ok {
+    if hz && uptime && load && cpu && dir && list && self_ok && exe_ok && name_ok {
         0
     } else {
         1
@@ -396,7 +410,7 @@ mod tests {
     #[test]
     fn a_listing_with_one_of_everything_is_good() {
         let mut l = Listing::new();
-        for name in [&b"."[..], b"..", b"hz", b"uptime", b"loadavg", b"self", b"1", b"42"] {
+        for name in [&b"."[..], b"..", b"hz", b"uptime", b"loadavg", b"cpuinfo", b"self", b"1", b"42"] {
             l.add(name);
         }
         assert!(l.good());

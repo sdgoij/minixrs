@@ -331,6 +331,23 @@ from resolving, is under `# Resolved issues`.
    are both in the picture.
    (`Justfile`, `run-doom-x86`, `desktop-x86`)
 
+## x86_64 (`[x86]`)
+
+96. **An AP loops in a kernel `#GP` under `-smp 2`, and its dump floods the console.**
+   In the embedded `smp-exec`/`procfs` image with two CPUs the AP takes a nested
+   general-protection fault right after `SMP: AP user entry`. The RIP in every
+   frame is the same kernel address (`0x21BE4B`) while the frame's RSP drops by
+   `0x60` per line, which is the `#GP` handler faulting on the frame it was
+   handed rather than a user process being killed once. `exception_gpf_entry`
+   (`crates/arch-x86_64/src/asm.rs`) prints `G` and `rust_gpf_handler` prints the
+   error code and frame words (`wr_hex`) straight to COM1 without the BKL, on
+   purpose (a fatal kernel fault must not wedge the other CPUs), so the flood
+   byte-interleaves any userspace write and breaks whole-line smoke assertions.
+   This is why the two-CPU `nproc --all` check for SMP-020c is not a gate yet.
+   Next: resolve `0x21BE4B` against the built `kernel-boot` symbols
+   (`addr2line`/`nm`) and inspect the AP's first user-entry frame.
+   (`crates/arch-x86_64/src/asm.rs`, `rust_gpf_handler`, `exception_gpf_entry`)
+
 ---
 
 # Resolved issues

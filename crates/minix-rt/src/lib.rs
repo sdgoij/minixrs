@@ -1170,6 +1170,77 @@ pub fn kernel_call(call_nr: i32, msg: &mut [u8; 64]) -> i32 {
     unsafe { syscall2(NR_KERNEL_CALL, call_nr as u64, msg.as_mut_ptr() as u64) as i32 }
 }
 
+/// `SYS_GETINFO` (kernel call 26) and its `GET_MACHINE` request (12), with the
+/// message's fields at C's union offsets plus the 8-byte header. Only the
+/// kernel-side arm reads them, so a host build has no use for them.
+#[cfg(target_os = "minix")]
+const SYS_GETINFO: i32 = 26;
+#[cfg(target_os = "minix")]
+const GET_MACHINE: i32 = 12;
+#[cfg(target_os = "minix")]
+const GETINFO_REQUEST_OFF: usize = 8;
+#[cfg(target_os = "minix")]
+const GETINFO_VAL_PTR_OFF: usize = 16;
+#[cfg(target_os = "minix")]
+const GETINFO_VAL_LEN_OFF: usize = 24;
+
+/// Read `processors_count` from the head of a kernel `Machine` reply.
+///
+/// The kernel copies its `Machine` struct (`crates/kernel/src/glo.rs`) byte for
+/// byte and `processors_count` is its first field, so the parse is a fixed
+/// offset. `None` when the buffer is too short to hold that leading `u32`.
+pub fn processors_count_from_machine(buf: &[u8]) -> Option<u32> {
+    let head: [u8; 4] = buf.get(0..4)?.try_into().ok()?;
+    Some(u32::from_ne_bytes(head))
+}
+
+/// Count the `processor` lines in a `/proc/cpuinfo` body.
+///
+/// A line counts when it begins with `processor` followed by end of line or a
+/// space, tab or colon, so the field of each block is counted once and prose
+/// that merely contains the word is not. A body with no such line yields 0.
+pub fn count_processors_in_cpuinfo(text: &[u8]) -> u32 {
+    let mut count = 0u32;
+    for line in text.split(|&b| b == b'\n') {
+        if !line.starts_with(b"processor") {
+            continue;
+        }
+        let ok = match line.get(b"processor".len()) {
+            None => true,
+            Some(&c) => c == b' ' || c == b'\t' || c == b':',
+        };
+        if ok {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Ask the kernel how many processors it started.
+///
+/// `GET_MACHINE` copies the caller's `Machine` struct into the buffer named by
+/// `val_ptr`; `processors_count` is its first `u32`. `None` when the call fails.
+#[cfg(target_os = "minix")]
+pub fn sys_getmachine_processor_count() -> Option<u32> {
+    let mut machine = [0u8; 32];
+    let mut msg = [0u8; 64];
+    msg[GETINFO_REQUEST_OFF..GETINFO_REQUEST_OFF + 4].copy_from_slice(&GET_MACHINE.to_ne_bytes());
+    msg[GETINFO_VAL_PTR_OFF..GETINFO_VAL_PTR_OFF + 8]
+        .copy_from_slice(&(machine.as_mut_ptr() as u64).to_ne_bytes());
+    msg[GETINFO_VAL_LEN_OFF..GETINFO_VAL_LEN_OFF + 4]
+        .copy_from_slice(&(machine.len() as i32).to_ne_bytes());
+    if kernel_call(SYS_GETINFO, &mut msg) != 0 {
+        return None;
+    }
+    processors_count_from_machine(&machine)
+}
+
+/// A host build has no kernel to ask.
+#[cfg(not(target_os = "minix"))]
+pub fn sys_getmachine_processor_count() -> Option<u32> {
+    None
+}
+
 /// Invoke SYS_VIRCOPY (kernel call 15) — copy data between process address spaces.
 ///
 /// Matches C: `sys_vircopy()` in `.refs/minix-3.3.0/minix/lib/libsys/sys_vircopy.c`
@@ -2194,6 +2265,36 @@ mod tests {
             assert_eq!(w.pos, 4);
         }
         assert_eq!(&buf, b"hell");
+    }
+
+    #[test]
+    fn processors_count_reads_the_head_of_the_machine_reply() {
+        // `processors_count` is the first `u32` of the kernel's `Machine`.
+        let mut machine = [0u8; 32];
+        machine[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(processors_count_from_machine(&machine), Some(2));
+    }
+
+    #[test]
+    fn processors_count_is_none_when_the_reply_is_too_short() {
+        // A reply that never reached four bytes has no processor count, which
+        // is not the same as a count of zero.
+        assert_eq!(processors_count_from_machine(&[1, 0, 0]), None);
+        assert_eq!(processors_count_from_machine(&[]), None);
+    }
+
+    #[test]
+    fn count_processors_counts_one_line_per_block() {
+        let text = b"processor\t: 0\n\nprocessor\t: 1\n";
+        assert_eq!(count_processors_in_cpuinfo(text), 2);
+    }
+
+    #[test]
+    fn count_processors_ignores_the_word_in_other_text() {
+        // The word must start the line and be followed by a field separator.
+        let text = b"notprocessor: 1\nprocessors: 2\nprocessor: 0\n";
+        assert_eq!(count_processors_in_cpuinfo(text), 1);
+        assert_eq!(count_processors_in_cpuinfo(b""), 0);
     }
 
     #[test]

@@ -274,11 +274,12 @@ coreutils uname -n	gate
 # Put the image's name back, so a later step that reads it sees what it shipped.
 coreutils hostname minix	
 coreutils uname -n	minix
-# `nproc` reports the CPUs the kernel runs, which is one (`CONFIGURED_CPUS` in the
-# C library's `sysconf`, the same answer `std`'s `available_parallelism` gives).
-# `--all` is the `sysconf(_SC_NPROCESSORS_CONF)` path; the plain form is std's,
-# and `OMP_NUM_THREADS` overrides only the plain form. `--ignore` is subtracted and
-# then clamped to at least 1, so 1 minus 5 is still 1.
+# `nproc` reports the CPUs the kernel runs. `--all` reads `_SC_NPROCESSORS_CONF`
+# through the C library's `sysconf`, which reads `/proc/cpuinfo` (the fs server
+# builds that from the kernel's `GET_MACHINE`); the plain form follows `std`'s
+# `available_parallelism` (still hardcoded to 1). This gate boots on one CPU, so
+# both are 1 here; `OMP_NUM_THREADS` overrides only the plain form. `--ignore` is
+# subtracted and then clamped to at least 1, so 1 minus 5 is still 1.
 coreutils nproc	1
 coreutils nproc --all	1
 coreutils nproc --ignore=5	1

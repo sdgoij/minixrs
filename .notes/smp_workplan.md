@@ -3,11 +3,11 @@
 Status: **M0 through M7 substantive SMP work is complete and committed on
 x86_64, aarch64 and riscv64** (recursive BKL, pull-steal placement, remote TLB
 shootdown, allocator locks, AP local timers). The one remaining open row is
-SMP-020 (userspace-facing CPU plumbing: `pick_cpu`, `sysconf`, procfs); SMP-017
-is closed as not needed. The design is in `.notes/smp.md`. This file is the
-supervisor's tracker: chunk IDs, file ownership, dependencies, acceptance, and
-the progress log. An agent owns a chunk's write scope; the supervisor runs the
-workspace gate after each wave.
+SMP-020d (SCHED `pick_cpu`; `sysconf` and procfs CPU reporting landed as
+SMP-020c); SMP-017 is closed as not needed. The design is in `.notes/smp.md`.
+This file is the supervisor's tracker: chunk IDs, file ownership, dependencies,
+acceptance, and the progress log. An agent owns a chunk's write scope; the
+supervisor runs the workspace gate after each wave.
 
 ## Rules for every chunk
 
@@ -60,9 +60,11 @@ workspace gate after each wave.
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | closed: not needed while device IRQs are BSP-pinned (APs wake on the SBI software interrupt) |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
-| SMP-020 | M5 | SCHED pick_cpu choosing an allowed CPU, sysconf returning the real online CPU count, and per-CPU procfs (`pick_cpu` currently always returns CPU 0 and `sysconf` returns a hardcoded 1) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | queued |
+| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | in progress (SMP-020c done, SMP-020d queued) |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
+| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done (host-tested; a 2-CPU userspace check waits on the AP #GP flood, KNOWN_ISSUES) |
+| SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs` | SMP-020c | queued |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-030 | M5 | riscv64 AP local timer: each AP arms its own per-hart `stimecmp`; a per-CPU tick counter and a boot self-check prove the tick | `crates/arch-riscv64/src/clint.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/clock.rs`, `crates/xtask/src/gate.rs` | SMP-021 | done |
@@ -608,6 +610,22 @@ interrupts disabled on entry.
   needed while device IRQs stay pinned to the BSP and riscv APs wake on the SBI
   software interrupt. SMP-020 is the one remaining open row. No row was
   renumbered.
+- 2026-12-08: split the SMP-020 umbrella. SMP-020c exposes the real
+  started-CPU count. The fs server (a privileged process) asks the kernel with
+  `GET_MACHINE` (`minix_rt::sys_getmachine_processor_count`) and `/proc/cpuinfo`,
+  now registered in the procfs root, prints one block per processor.
+  `sysconf(_SC_NPROCESSORS_CONF/ONLN)` cannot make that kernel call itself (a
+  normal process's `s_k_call_mask` denies `GET_INFO`), so it reads
+  `/proc/cpuinfo` and counts `processor` lines with
+  `minix_rt::count_processors_in_cpuinfo`, the same file-read shape `getloadavg`
+  uses for `/proc/loadavg`; both helpers have host tests. A run of the embedded
+  `smp-exec` image also showed a pre-existing AP `#GP` loop (the `G0010` dumps
+  from `exception_gpf_entry`, printed without the BKL), which byte-interleaves
+  any whole-line assertion, so the 2-CPU userspace check is recorded in
+  `KNOWN_ISSUES.md` rather than gated here; default `nproc` still follows std's
+  hardcoded `available_parallelism`, a separate std PAL item. The earlier
+  SMP-020a and SMP-020b rows are the schedule-IPI handshakes and keep their IDs;
+  SMP-020d (SCHED `pick_cpu` and honouring the CPU hint) remains queued.
 
 ## SMP-014 design note
 

@@ -30,6 +30,13 @@ pub static ROOT_FILES: &[File] = &[
         mode: REG_ALL_MODE,
         data: FileData::Static(root_loadavg),
     },
+    // `/proc/cpuinfo`: one block per processor. The count is the kernel's
+    // `GET_MACHINE` reply (`crate::procfs::cpuinfo::root_cpuinfo`).
+    File {
+        name: "cpuinfo",
+        mode: REG_ALL_MODE,
+        data: FileData::Static(crate::procfs::cpuinfo::root_cpuinfo),
+    },
     // `/proc/self`: a symlink to the asking process's own pid directory. The
     // target depends on who is looking, so `tree::rdlink_hook` produces it from
     // the caller's endpoint, which VFS passes with each lookup.
@@ -169,11 +176,11 @@ mod tests {
         // Every entry but the sentinel must name something this port can produce: a file whose
         // content it computes, or a link whose target its hook builds. A stub whose output is a
         // constant masquerades as data, so the list stays short on purpose.
-        let names: [&str; 4] = ["hz", "uptime", "loadavg", "self"];
+        let names: [&str; 5] = ["hz", "uptime", "loadavg", "cpuinfo", "self"];
         for (i, name) in names.iter().enumerate() {
             assert_eq!(ROOT_FILES[i].name, *name);
         }
-        assert_eq!(ROOT_FILES[3].mode, LNK_ALL_MODE, "`self` is a link, not a file");
+        assert_eq!(ROOT_FILES[4].mode, LNK_ALL_MODE, "`self` is a link, not a file");
         assert_eq!(ROOT_FILES.len(), names.len() + 1);
     }
 

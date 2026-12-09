@@ -70,13 +70,25 @@ pub fn print_cpu(cpu_info: &CpuInfo, id: u32) {
     buf_write("\n");
 }
 
+/// Print one Linux-style `/proc/cpuinfo` block per processor.
+///
+/// Only the `processor` line is written. The vendor, model, family and flags
+/// this port's `CpuInfo` carries are x86-only, and the kernel has no source for
+/// them on RISC-V or AArch64; a value there would be fabricated. The count is
+/// what a reader of this file on an SMP guest most needs, and it is the figure
+/// the kernel reports.
+pub fn write_cpuinfo(processors: u32) {
+    for id in 0..processors {
+        buf_write_fmt(format_args!("processor\t: {id}\n\n"));
+    }
+}
+
 /// Root `/proc/cpuinfo` handler.
 ///
-/// TODO: call `sys_getmachine()` and `sys_getcpuinfo()` to obtain real
-///       `machine.processors_count` and per-CPU `CpuInfo` data.
+/// The processor count comes from the kernel's `GET_MACHINE` reply; a failed
+/// call falls back to one, which is the only CPU no SMP boot can do without.
 pub fn root_cpuinfo() {
-    // Stub: write minimal output.
-    buf_write("0\n");
+    write_cpuinfo(minix_rt::sys_getmachine_processor_count().unwrap_or(1));
 }
 
 #[cfg(test)]
@@ -110,10 +122,25 @@ mod tests {
     }
 
     #[test]
-    fn root_cpuinfo_does_not_panic() {
-        buf::buf_init(0, 64);
+    fn write_cpuinfo_prints_one_block_per_processor() {
+        // Two processors means exactly two `processor` lines. The old stub wrote
+        // a bare `0\n` with no `processor` line at all, so this fails against it.
+        buf::buf_init(0, 256);
+        write_cpuinfo(2);
+        let (data, len) = buf::buf_get();
+        let text = core::str::from_utf8(&data[..len]).unwrap();
+        let processor_lines = text.lines().filter(|l| l.starts_with("processor")).count();
+        assert_eq!(processor_lines, 2);
+    }
+
+    #[test]
+    fn root_cpuinfo_falls_back_to_one_without_a_kernel() {
+        // A host build has no `GET_MACHINE`, so the handler falls back to one.
+        buf::buf_init(0, 256);
         root_cpuinfo();
-        let (_, len) = buf::buf_get();
-        assert!(len > 0);
+        let (data, len) = buf::buf_get();
+        let text = core::str::from_utf8(&data[..len]).unwrap();
+        let processor_lines = text.lines().filter(|l| l.starts_with("processor")).count();
+        assert_eq!(processor_lines, 1);
     }
 }
