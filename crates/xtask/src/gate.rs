@@ -1273,6 +1273,15 @@ fn table() -> Vec<Gate> {
         ),
         g_cpus(
             2,
+            "smp-cpus",
+            X86_ONLY,
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            smoke_markers("tools/smoke/smp-cpus.tsv", &["SMP: AP user entry"]),
+            "smp-cpus: userspace sees the started CPU count under -smp 2 ({arch})",
+        ),
+        g_cpus(
+            2,
             "smp-ipc",
             ALL,
             Seconds::Fixed(120),
@@ -1374,6 +1383,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("smp-tlb", "x86"),
     ("smp-timer", "x86"),
     ("smp-exec", "x86"),
+    ("smp-cpus", "x86"),
     ("smp-ipc", "x86"),
     ("fork", "x86"),
     ("waitid", "x86"),

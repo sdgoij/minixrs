@@ -2,12 +2,16 @@
 
 Status: **M0 through M7 substantive SMP work is complete and committed on
 x86_64, aarch64 and riscv64** (recursive BKL, pull-steal placement, remote TLB
-shootdown, allocator locks, AP local timers). The one remaining open row is
-SMP-020d (SCHED `pick_cpu`; `sysconf` and procfs CPU reporting landed as
-SMP-020c); SMP-017 is closed as not needed. The design is in `.notes/smp.md`.
-This file is the supervisor's tracker: chunk IDs, file ownership, dependencies,
-acceptance, and the progress log. An agent owns a chunk's write scope; the
-supervisor runs the workspace gate after each wave.
+shootdown, allocator locks, AP local timers). SMP-020c (`sysconf` and procfs CPU
+reporting) is implemented and gated end to end on x86_64 through the `smp-cpus`
+gate; its 2-CPU userspace check is blocked on aarch64/riscv64 because the
+`coreutils` multicall does not run under `-smp 2` there (KNOWN_ISSUES item 99,
+see the progress log), so the SMP-020 umbrella stays open for those arches and
+for SMP-020d (SCHED `pick_cpu`). SMP-017 is closed as
+not needed. The design is in `.notes/smp.md`. This file is the supervisor's
+tracker: chunk IDs, file ownership, dependencies, acceptance, and the progress
+log. An agent owns a chunk's write scope; the supervisor runs the workspace gate
+after each wave.
 
 ## Rules for every chunk
 
@@ -60,10 +64,10 @@ supervisor runs the workspace gate after each wave.
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | closed: not needed while device IRQs are BSP-pinned (APs wake on the SBI software interrupt) |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
-| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | in progress (SMP-020c done, SMP-020d queued) |
+| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | in progress (SMP-020c gated on x86_64, blocked on aarch64/riscv64; SMP-020d queued) |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
-| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done (host-tested; the 2-CPU userspace check now runs under `smp-exec`/`smp-ipc` after KNOWN_ISSUES items 96 and 97 resolved) |
+| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done on x86_64: the x86-only `smp-cpus` gate runs `tools/smoke/smp-cpus.tsv` (`coreutils nproc --all`, whole-line `2`) under `-smp 2`; blocked on aarch64/riscv64, where the multicall does not run under `-smp 2` (KNOWN_ISSUES item 99, progress log 2026-12-09) |
 | SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs` | SMP-020c | queued |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
@@ -647,6 +651,36 @@ interrupts disabled on entry.
   gate fails 5/5 without the fix. Validation on x86: `smp-exec` 3/3, `smp-ipc` green, workspace
   tests, clippy and `just check` green; `cargo xtask gate-arches` re-runs both SMP gates on aarch64
   and riscv64.
+- 2026-12-09: the SMP-020c userspace count was first tried as a second step of
+  `tools/smoke/smp-exec.tsv`, `coreutils nproc --all` with the whole-line
+  expectation `2`, after `/bin/smptest`. The multicall reaches the new `sysconf`
+  because `coreutils/Cargo.toml` links `minix-libc` for `target_os = "minix"`, so
+  `nproc --all`'s `libc::sysconf(_SC_NPROCESSORS_CONF)` resolves to
+  `processors_online()`, which reads `/proc/cpuinfo`; `just build <arch>` builds
+  and copies that binary in the gate's prepare path, so the image is never a stale
+  artifact. x86_64 was green 2/2 and the log showed `# coreutils nproc --all` then
+  `2`. aarch64 and riscv64 never reached a green step: the command was echoed with
+  its terminating newline and the guest produced no output and no prompt until the
+  deadline. That is not the harness: a manual `-smp 2` boot that typed
+  `coreutils nproc --all` 45 s after the prompt, with boot output already quiet,
+  stalled the same way, as did `coreutils uname -n` (which reads no `/proc`) and a
+  run with the non-x86 budget raised to 479 s. Small boot binaries (`/bin/smptest`,
+  `/bin/smpipc`) do run under `-smp 2` on both arches, and `coreutils` runs at one
+  CPU on all three, so the suspect is the multicall's launch under an AP. Because a
+  shared step would turn `gate-arches` red, it was removed from `smp-exec` (that
+  scenario is back to the `/bin/smptest` step alone) and the non-x86 stall is
+  recorded as KNOWN_ISSUES item 99, not root-caused.
+- 2026-12-09: SMP-020c gated on x86_64 through its own `smp-cpus` gate.
+  `tools/smoke/smp-cpus.tsv` holds the single step `coreutils nproc --all` with
+  the whole-line expectation `2`; the gate boots `-smp 2` and requires the
+  `SMP: AP user entry` marker. `cargo xtask gate smp-cpus --arch x86` is green on
+  repeated runs, and its log shows `# coreutils nproc --all` then `2`. The value is
+  the started CPU count, not a constant: the single-CPU `coreutils-minix` scenario
+  asserts `1` for the same command, so `-smp 1` would answer `1`. The gate is
+  registered in `ARCH_GATES` for x86 only (`X86_ONLY`), so `gate-arches` does not
+  run it on aarch64 or riscv64. SMP-020c is therefore claimed on x86_64 only; the
+  aarch64 and riscv64 halves stay open, blocked by KNOWN_ISSUES item 99, and
+  SMP-020d remains queued.
 
 ## SMP-014 design note
 

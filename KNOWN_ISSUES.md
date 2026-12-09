@@ -207,6 +207,22 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     `BOOT_BINS`; the recipe now requests 8192 blocks like aarch64, but the builder still has no
     out-of-space check. (`crates/boot-image/src/minixfs.rs`, `Justfile`)
 
+99. **On aarch64 and riscv64 the `coreutils` multicall does not run under `-smp 2` (found
+    2026-12-09, not root-caused).** Under `-smp 2` on both arches the guest echoes a
+    `/bin/coreutils` command and then prints no output and no prompt until the gate's deadline
+    (more than 120 s). This is not the `sysconf` read that `nproc --all` performs: it happens the
+    same way for `coreutils uname -n`, which reads no `/proc`. The small boot binaries
+    `/bin/smptest` and `/bin/smpipc` do run under `-smp 2` on both arches, and the multicall runs
+    at one CPU on all three arches (`tools/smoke/coreutils-minix.tsv`), so the suspect is the
+    multicall's launch under an AP, not the IPC or `sysconf` path on its own. The ~6 MiB static
+    binary reaches `main` through `coreutils/src/bin/coreutils.rs`, on a CPU that entered
+    userspace from the AP loop that prints `SMP: AP user entry`
+    (`crates/kernel-boot/src/aarch64.rs`, `crates/kernel-boot/src/riscv64.rs`). Not root-caused:
+    no measurement yet separates the exec pre-fault, the address-space switch, or a block on a
+    resource from the AP's first user process here. It blocks extending the 2-CPU userspace CPU
+    count check past x86: `smp-cpus` (`tools/smoke/smp-cpus.tsv`, `crates/xtask/src/gate.rs`) runs
+    on x86_64 only for this reason, and should be widened once the launch path is fixed.
+
 ---
 
 ## RISC-V (`[riscv]`)

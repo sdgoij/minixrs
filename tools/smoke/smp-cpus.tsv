@@ -1,0 +1,10 @@
+# The SMP CPU-count scenario, driven by `cargo xtask gate smp-cpus --arch x86`.
+#
+# `nproc --all` calls `libc::sysconf(_SC_NPROCESSORS_CONF)`, whose minix
+# implementation reads `/proc/cpuinfo` (one `processor` block per started CPU,
+# built by the fs server from the kernel's `GET_MACHINE`). The gate boots with
+# `-smp 2`, so the answer is the started CPU count, not a constant: the
+# single-CPU `coreutils-minix` scenario asserts `1` for the same command, and
+# under `-smp 1` this step would also answer `1`. A whole-line `2` also rejects
+# the `1` a failed read would fall back to.
+coreutils nproc --all	2
