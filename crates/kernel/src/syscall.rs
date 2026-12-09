@@ -525,6 +525,43 @@ fn console_diagnostic(what: &[u8], errno: i64) {
     crate::hal::serial_write_byte(b'\n');
 }
 
+/// Size of the staging buffer for a caller's console write. `read_from_proc`
+/// copies into kernel memory, so a write is staged in chunks of this size rather
+/// than copied whole; a write larger than this must still be delivered in full.
+const CONSOLE_WRITE_CHUNK: usize = 256;
+
+/// Copy `total` bytes from the caller, starting at `addr`, to the console,
+/// translating `\n` to `\r\n`, and return how many bytes were written.
+///
+/// `read` copies up to `dst.len()` bytes from the caller at `addr + offset` and
+/// returns 0 or a negative errno; `put` emits one byte. On a `read` failure the
+/// bytes already written are returned as a short write, or the errno when none
+/// were written, matching `write(2)`. Every chunk is written, so a write larger
+/// than one chunk is not silently truncated.
+fn write_console(
+    total: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> i32,
+    mut put: impl FnMut(u8),
+) -> i64 {
+    let mut chunk = [0u8; CONSOLE_WRITE_CHUNK];
+    let mut done = 0usize;
+    while done < total {
+        let n = (total - done).min(CONSOLE_WRITE_CHUNK);
+        let err = read(done, &mut chunk[..n]);
+        if err != 0 {
+            return if done == 0 { err as i64 } else { done as i64 };
+        }
+        for &c in &chunk[..n] {
+            if c == b'\n' {
+                put(b'\r');
+            }
+            put(c);
+        }
+        done += n;
+    }
+    done as i64
+}
+
 /// SYS_write (3) — write to a file descriptor.
 /// fd=1 (stdout), fd=2 (stderr) go to serial output, unless the process
 /// VFS-owns them (dup2'd redirect), in which case the write is forwarded
@@ -549,37 +586,45 @@ pub unsafe fn sys_write_handler(caller: *mut crate::proc::Proc, args: &[u64; 6])
         }
         // Serial output shortcut for console writes.
         if count > 0 {
-            let n = count.min(256);
-            let mut chunk = [0u8; 256];
+            let proc_nr = if caller.is_null() { -1 } else { (*caller).p_nr };
+            let base = buf as u64;
             // `buf` is an address in the *caller's* space, so this is a transfer out of
             // its address space. On an arch whose two spaces are separate memories the
             // kernel cannot read it and has to ask the host, which is what
             // `read_from_proc` does; on the hardware arches it reduces to the copy this
-            // always did. Reading `buf` directly instead — as this did — is why a
-            // panic message never appeared on wasm: the kernel read its own memory at
-            // that address and sent that to the console, which for a panic message
-            // meant silence. Found while tracing a panic from its syscall sequence
+            // always did. Reading `buf` directly instead (as this did) is why a panic
+            // message never appeared on wasm: the kernel read its own memory at that
+            // address and sent that to the console, which for a panic message meant
+            // silence. Found while tracing a panic from its syscall sequence
             // (finding 28).
-            let proc_nr = if caller.is_null() { -1 } else { (*caller).p_nr };
-            let r = crate::vm::read_from_proc(proc_nr, buf as u64, chunk.as_mut_ptr(), n);
-            if r != 0 {
-                // Say so out loud. Failing silently here is what made a panicking
-                // instance look like one that had simply stopped: the process's last
-                // act is `write(2, "panic: ...")`, and if the console write cannot read
-                // the message, the message — the only account of why — is discarded and
-                // nothing records that it was.
-                console_diagnostic(
-                    b"! write: cannot read caller's console buffer, errno=0x",
-                    r as i64,
-                );
-                return -14; // EFAULT
-            }
-            for &c in chunk.iter().take(n) {
-                if c == b'\n' {
-                    crate::hal::serial_write_byte(b'\r');
-                }
-                crate::hal::serial_write_byte(c);
-            }
+            return write_console(
+                count,
+                |offset, dst| {
+                    // SAFETY: `dst` is `dst.len()` writable bytes and `base + offset` is
+                    // inside the caller's requested buffer.
+                    let r = unsafe {
+                        crate::vm::read_from_proc(
+                            proc_nr,
+                            base + offset as u64,
+                            dst.as_mut_ptr(),
+                            dst.len(),
+                        )
+                    };
+                    if r != 0 {
+                        // Say so out loud. Failing silently here is what made a
+                        // panicking instance look like one that had simply stopped: the
+                        // process's last act is `write(2, "panic: ...")`, and if the
+                        // console write cannot read the message, the message (the only
+                        // account of why) is discarded and nothing records that it was.
+                        console_diagnostic(
+                            b"! write: cannot read caller's console buffer, errno=0x",
+                            r as i64,
+                        );
+                    }
+                    r
+                },
+                crate::hal::serial_write_byte,
+            );
         }
         count as i64
     } else {
@@ -1441,8 +1486,10 @@ pub unsafe fn init_basic_syscalls() {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use crate::table::proc_init;
+    use std::vec::Vec;
 
     #[test]
     fn test_getpid_returns_endpoint() {
@@ -1705,5 +1752,88 @@ mod tests {
             }
             assert!(pop_pending_exit().is_none());
         }
+    }
+
+    // Bytes must avoid `\n` so the collected output can be compared against the
+    // source directly; the newline translation has its own test below.
+    fn non_newline_source(len: usize) -> Vec<u8> {
+        (0..len as u32)
+            .map(|i| b'A' + (i % 26) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn test_console_write_all_chunks() {
+        let src = non_newline_source(600);
+        let mut out: Vec<u8> = Vec::new();
+        let r = write_console(
+            src.len(),
+            |offset, dst| {
+                let n = dst.len();
+                dst.copy_from_slice(&src[offset..offset + n]);
+                0
+            },
+            |b| out.push(b),
+        );
+        assert_eq!(r, 600, "the return must be the full requested count");
+        assert_eq!(
+            out, src,
+            "every chunk of the write must reach the console, not just the first"
+        );
+    }
+
+    #[test]
+    fn test_console_write_newline_translation_across_chunk_boundary() {
+        // Index 255 is the last byte of the first 256-byte chunk, so the `\n`
+        // sits exactly on the chunk boundary.
+        let mut src: Vec<u8> = (0..300).map(|_| b'A').collect();
+        src[255] = b'\n';
+        let mut out: Vec<u8> = Vec::new();
+        let r = write_console(
+            src.len(),
+            |offset, dst| {
+                let n = dst.len();
+                dst.copy_from_slice(&src[offset..offset + n]);
+                0
+            },
+            |b| out.push(b),
+        );
+        assert_eq!(r, 300, "the return must be the full requested count");
+        let mut expected = src.clone();
+        expected.insert(255, b'\r');
+        assert_eq!(
+            out, expected,
+            "a newline on the chunk boundary must still be expanded to CR LF"
+        );
+    }
+
+    #[test]
+    fn test_console_write_short_on_error_after_progress() {
+        let src = non_newline_source(600);
+        let mut calls = 0;
+        let r = write_console(
+            src.len(),
+            |offset, dst| {
+                calls += 1;
+                if calls == 1 {
+                    let n = dst.len();
+                    dst.copy_from_slice(&src[offset..offset + n]);
+                    0
+                } else {
+                    -14
+                }
+            },
+            |_b| {},
+        );
+        assert_eq!(
+            r, 256,
+            "a failed chunk after progress is a short write, not an error"
+        );
+    }
+
+    #[test]
+    fn test_console_write_errno_when_nothing_written() {
+        let r = write_console(300, |_offset, _dst| -14, |_b| {});
+        assert_eq!(r, -14, "a failure before any progress is the errno itself");
     }
 }
