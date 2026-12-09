@@ -334,25 +334,33 @@ from resolving, is under `# Resolved issues`.
 ## x86_64 (`[x86]`)
 
 96. **An AP loops in a kernel `#GP` under `-smp 2`, and its dump floods the console.**
-   In the embedded `smp-exec`/`procfs` image with two CPUs the AP takes a nested
-   general-protection fault right after `SMP: AP user entry`. The RIP in every
-   frame is the same kernel address (`0x21BE4B`) while the frame's RSP drops by
-   `0x60` per line, which is the `#GP` handler faulting on the frame it was
-   handed rather than a user process being killed once. `exception_gpf_entry`
-   (`crates/arch-x86_64/src/asm.rs`) prints `G` and `rust_gpf_handler` prints the
-   error code and frame words (`wr_hex`) straight to COM1 without the BKL, on
-   purpose (a fatal kernel fault must not wedge the other CPUs), so the flood
-   byte-interleaves any userspace write and breaks whole-line smoke assertions.
-   This is why the two-CPU `nproc --all` check for SMP-020c is not a gate yet.
-   `llvm-addr2line` resolves `0x21BE4B` to the final `iretq` of
-   `sched_ipi_entry` (`crates/arch-x86_64/src/apic.rs`), and the error code is
-   `0x10` (selector `0x10`, the kernel data segment), which is what `iretq`
-   reports when it pops a kernel `SS` on a return whose `CS` says user mode. So
-   the AP's IPI return frame is misaligned or mislabelled, not a bad instruction
-   stream. Next: a GDB session on the AP (`break *sched_ipi_entry`, watch RSP and
-   the frame's `CS`/`SS` in the pushed iretq frame) is needed; guessing a fix is
-   not appropriate.
-   (`crates/arch-x86_64/src/apic.rs`, `rust_gpf_handler`, `exception_gpf_entry`)
+   Measured with QEMU `-d int` and the gdbstub: the AP takes a `#GP` with error
+   code `0x10` at the final `iretq` of `sched_ipi_entry`
+   (`crates/arch-x86_64/src/apic.rs`); `llvm-addr2line` resolves the RIP
+   `0x21BE4B` there. The frame at the fault is `RIP=syscall_handler_c`,
+   `CS=0x0008` (RPL 0, a kernel return), `RFLAGS=0x00010202`,
+   `RSP=0xFFFF80000EEC7DA0`, `SS=0x0010`. `SYSCALL` leaves `SS` at
+   `STAR[63:48] + 8 = 0x10`, which is GDT index 2, a DPL-3 user data descriptor;
+   QEMU's 64-bit `iret` pops and validates `SS` even for a same-CPL return and
+   raises `#GP(new_ss & 0xfffc) = #GP(0x10)` because `dpl(3) != rpl(0)`.
+   `exception_gpf_entry` then prints `G` plus the frame (`rust_gpf_handler`,
+   `wr_hex`) straight to COM1 without the BKL and re-enters about 190 times, so
+   the dump byte-interleaves any userspace write and breaks whole-line smoke
+   assertions. Canonicalising `SS` (for example `mov ax, 0x20; mov ss, ax` in
+   `syscall_entry`) removes the flood, but that only exposes item 97.
+   (`crates/arch-x86_64/src/apic.rs`, `crates/arch-x86_64/src/asm.rs`, `syscall_entry`)
+
+97. **With the AP surviving its first IPI under `-smp 2`, the SMP workload stalls.**
+   Applying the item-96 `SS` canonicalisation stops the `#GP` flood, but
+   `cargo xtask gate smp-exec --arch x86` then reports step 1 (`/bin/smptest`)
+   unanswered. `-d int` shows the AP time-slicing user code at VFS/VM-style
+   addresses while the BSP sits in `syscall_handler_c`'s halt loop; `hangdump`
+   shows every server blocked in `receive` (`rts=0x8`, `GETFROM=0x7bff`), `init`
+   runnable, and no `smptest`. So the earlier green `smp-exec` was passing
+   because the AP died at its first IPI, not because the AP ran the work. Next:
+   isolate whether a process placed on the AP breaks a BSP-only assumption, or a
+   cross-CPU fork/exec/IPC path deadlocks.
+   (`crates/kernel/src/sched.rs`, `crates/kernel/src/ipc.rs`, `crates/servers/src/vfs`)
 
 ---
 
