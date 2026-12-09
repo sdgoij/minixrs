@@ -61,10 +61,10 @@ const ENOSYS: i32 = -71;
 // Message types (from com.h).
 // NOTE: these match arch_common::com values: SCHEDULING_BASE = 0xF00
 const SCHEDULING_NO_QUANTUM: i32 = 0xF01;
-const SCHEDULING_START: i32 = 0xF02;
+pub const SCHEDULING_START: i32 = 0xF02;
 const SCHEDULING_STOP: i32 = 0xF03;
 const SCHEDULING_SET_NICE: i32 = 0xF04;
-const SCHEDULING_INHERIT: i32 = 0xF05;
+pub const SCHEDULING_INHERIT: i32 = 0xF05;
 const SCHEDULING_NO_QUANTUM_NONBLOCK: i32 = 0xF06;
 
 // Types
@@ -188,12 +188,12 @@ fn _endpoint_p(endpoint: i32) -> i32 {
 
 /// Check if a message source is allowed (PM or RS only).
 pub fn accept_message(source: i32) -> bool {
-    matches!(source, -3 | -4) // PM_PROC_NR (-3) or RS_PROC_NR (-4)
+    source == arch_common::com::PM_PROC_NR || source == arch_common::com::RS_PROC_NR
 }
 
 /// Returns true if the process is a system process (parent is RS).
 fn is_system_proc(rmp: &SchedProc) -> bool {
-    rmp.parent == -4 // RS_PROC_NR
+    rmp.parent == arch_common::com::RS_PROC_NR
 }
 
 // Scheduling operations
@@ -224,9 +224,28 @@ pub unsafe fn do_start_scheduling(
         return Err(EPERM);
     }
 
-    let proc_nr = unsafe { sched_isemtyendpt(endpoint)? };
+    // Resolve the endpoint to a slot. A fresh process gets an empty slot. Until
+    // SCHEDULING_STOP exists (milestone 4), a slot can still be marked IN_USE by
+    // a process that has exited; the kernel gives a reused slot a fresh
+    // generation, so an IN_USE slot with a different endpoint is stale. Take it
+    // over rather than leaking the new child's slot.
+    let proc_nr = match unsafe { sched_isemtyendpt(endpoint) } {
+        Ok(n) => n,
+        Err(e) if e == EDEADEPT && msg_type == SCHEDULING_INHERIT => {
+            let n = _endpoint_p(endpoint);
+            if n < 0 || n as usize >= NR_PROCS {
+                return Err(EBADEPT);
+            }
+            n as usize
+        }
+        Err(e) => return Err(e),
+    };
     let base = SCHED_PROC.as_ptr();
     let rmp = unsafe { &mut *base.add(proc_nr) };
+
+    // Clear any stale IN_USE before pick_cpu so its load scan does not count the
+    // dead process on its old CPU; every field is repopulated below.
+    rmp.flags = 0;
 
     // Populate process slot.
     rmp.endpoint = endpoint;
@@ -271,11 +290,11 @@ pub unsafe fn do_start_scheduling(
     // Schedule the process.
     unsafe { schedule_process(rmp, SCHEDULE_CHANGE_ALL)? };
 
-    Ok(SCHED_PROC_NR)
+    Ok(OK)
 }
 
-/// SCHED_PROC_NR constant.
-pub const SCHED_PROC_NR: i32 = -7;
+/// The SCHED server's own process number, which is also its boot endpoint.
+pub const SCHED_PROC_NR: i32 = arch_common::com::SCHED_PROC_NR;
 
 /// Stop scheduling a process.
 pub unsafe fn do_stop_scheduling(endpoint: i32, source: i32) -> Result<(), i32> {
@@ -537,7 +556,7 @@ pub fn sched_server_main() {
     {
         // Syscall numbers for IPC.
         const RECEIVE_CALL: u64 = 47;
-        const SENDREC_CALL: u64 = 48;
+        const SEND_CALL: u64 = 46;
         const SENDNB_CALL: u64 = 51;
         const ANY: i32 = 0x0000ffff;
 
@@ -617,7 +636,14 @@ pub fn sched_server_main() {
                             src_ep,
                         )
                     } {
-                        Ok(nr) => nr,
+                        Ok(_) => {
+                            // The reply names the scheduler that took the
+                            // process over in its first field, overlaying the
+                            // request's schedulee endpoint (C's
+                            // m_sched_lsys_scheduling_start.scheduler).
+                            msg.m_payload.m2.m2i1 = SCHED_PROC_NR;
+                            OK
+                        }
                         Err(e) => e,
                     }
                 }
@@ -641,11 +667,13 @@ pub fn sched_server_main() {
                 }
             };
 
-            // Send the reply with the status code.
+            // Send the reply with a plain SEND. The receive half of a reply
+            // SENDREC would swallow the caller's next request, which is the
+            // crossed-sendrec deadlock at boot; C's reply() uses ipc_send.
             msg.m_type = status;
             unsafe {
                 minix_rt::syscall2(
-                    SENDREC_CALL,
+                    SEND_CALL,
                     src_ep as u64,
                     &mut msg as *mut arch_common::ipc::Message as u64,
                 );
@@ -716,10 +744,11 @@ mod tests {
 
     #[test]
     fn test_accept_message() {
-        assert!(accept_message(-3)); // PM_PROC_NR
-        assert!(accept_message(-4)); // RS_PROC_NR
-        assert!(!accept_message(-5)); // DS_PROC_NR
-        assert!(!accept_message(0));
+        assert!(accept_message(arch_common::com::PM_PROC_NR));
+        assert!(accept_message(arch_common::com::RS_PROC_NR));
+        assert!(!accept_message(arch_common::com::DS_PROC_NR));
+        assert!(!accept_message(-3)); // CLOCK, not PM
+        assert!(!accept_message(-4)); // IDLE, not RS
         assert!(!accept_message(1));
     }
 
@@ -960,7 +989,7 @@ mod tests {
     fn test_pick_cpu_keeps_system_proc_on_bsp() {
         // A system process (parent RS) gets a BSP-only mask from
         // `allowed_mask`, and the policy returns the BSP even on a loaded AP.
-        let mut p = proc_on(-4, 10, &[]);
+        let mut p = proc_on(arch_common::com::RS_PROC_NR, 10, &[]);
         p.cpu_mask = allowed_mask(&p, 4);
         let mut loads = [0u32; CONFIG_MAX_CPUS];
         loads[1] = 0; // an idle AP must still not take it
@@ -1010,7 +1039,7 @@ mod tests {
 
     #[test]
     fn test_allowed_mask_pins_system_and_init_to_bsp() {
-        let system = proc_on(-4, 10, &[]);
+        let system = proc_on(arch_common::com::RS_PROC_NR, 10, &[]);
         assert_eq!(allowed_mask(&system, 4), [0b1]);
         // init: endpoint == parent is the first-scheduled special case.
         let init = proc_on(1, 1, &[]);

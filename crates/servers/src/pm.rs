@@ -496,6 +496,18 @@ pub unsafe fn init_boot_procs(entries: &[arch_common::types::BootImage]) -> u32 
         }
         rmp.mp_name[name_len] = 0;
         rmp.mp_endpoint = entry.endpoint;
+        // C's `sef_cb_init_fresh` sets every boot process's parent: INIT is its
+        // own father (PM assumes `mp_parent` is always a valid slot), RS's parent
+        // is INIT, and every other system process's parent is RS. SCHED's
+        // `do_start_scheduling` relies on INIT's parent equalling its endpoint to
+        // take it over as the first scheduled process.
+        rmp.mp_parent = if entry.proc_nr == arch_common::com::INIT_PROC_NR
+            || entry.proc_nr == arch_common::com::RS_PROC_NR
+        {
+            arch_common::com::INIT_PROC_NR
+        } else {
+            arch_common::com::RS_PROC_NR
+        };
         rmp.mp_pid = slot as i32 + 1;
         // System processes are PRIV_PROC so `sig_proc`/`exit_proc` treat them as such and a signal
         // broadcast cannot terminate them (matching C, and the same rule the placeholder slots
@@ -4320,20 +4332,21 @@ pub unsafe fn handle_vfs_reply(_vfs_ep: i32, msg: &mut Message) {
     }
 }
 
-/// Initialize user-space scheduling for all boot processes.
+/// Take over scheduling of init for the SCHED server, matching C's
+/// `sched_init()` in `servers/pm/schedule.c`.
 ///
-/// Sends SCHEDULING_START to the SCHED server for each IN_USE process
-/// in PM's MProc table, matching C MINIX's `sched_init()` in `main.c`.
-/// The SCHED server calls SYS_SCHEDCTL to set p->p_scheduler, then
-/// SYS_SCHEDULE to set priority/quantum and clear RTS_NO_QUANTUM.
+/// At boot the only process that needs a user-space scheduler is init: every
+/// other boot process is a system process managed by RS, and every later user
+/// process descends from init. So this sends one SCHEDULING_START for init, at
+/// its existing queue priority (`USER_Q`) and quantum. The CPU is SCHED's
+/// `pick_cpu`, which pins init to the BSP because init's parent is itself.
 ///
-/// Uses SENDREC (matching C's _taskcall) so PM waits for each reply
-/// before moving to the next process. The SCHED server replies via
-/// SENDREC which pairs with PM's RECEIVE phase.
+/// Uses SENDREC, as C's `_taskcall` does. SCHED answers with a plain SEND, so
+/// PM's receive half takes the reply without crossing SCHED's next receive.
 ///
 /// # Safety
 ///
-/// Must be called after MProc table is populated and IPC is available.
+/// Must be called after the MProc table is populated and IPC is available.
 #[cfg(target_os = "minix")]
 pub unsafe fn sched_init() {
     let base = MPROC.as_ptr();
@@ -4342,28 +4355,32 @@ pub unsafe fn sched_init() {
 
     for slot in 0..NR_PROCS {
         let rmp = unsafe { &*base.add(slot) };
-        if rmp.mp_flags & IN_USE == 0 {
+        // Only non-system (user) processes are SCHED's to take over.
+        if rmp.mp_flags & IN_USE == 0 || rmp.mp_flags & PRIV_PROC != 0 {
             continue;
         }
+        // C asserts the only such process is init and that its parent is
+        // itself; `init_boot_procs` sets that.
+        let parent_e = if rmp.mp_parent >= 0 && (rmp.mp_parent as usize) < NR_PROCS {
+            unsafe { (*base.add(rmp.mp_parent as usize)).mp_endpoint }
+        } else {
+            rmp.mp_endpoint
+        };
 
-        // Build SCHEDULING_START message (m2 format).
-        // m2i1 = endpoint, m2i2 = parent,
-        // m2i3 = max_priority, m2l1 = quantum
+        // SCHEDULING_START with m2i1 = endpoint, m2i2 = parent,
+        // m2i3 = max priority, m2l1 = quantum.
         let mut msg = Message {
             m_source: 0,
-            m_type: 0xF02, // SCHEDULING_START
+            m_type: crate::sched::SCHEDULING_START,
             m_payload: unsafe { core::mem::zeroed() },
         };
         msg.m_payload.m2.m2i1 = rmp.mp_endpoint;
-        msg.m_payload.m2.m2i2 = rmp.mp_parent;
-        // User processes (INIT): USER_Q = 5.
-        // System processes: SRV_Q = 7.
-        msg.m_payload.m2.m2i3 = if rmp.mp_flags & PRIV_PROC != 0 { 7 } else { 5 };
-        msg.m_payload.m2.m2l1 = 200; // DEFAULT_USER_TIME_SLICE
+        msg.m_payload.m2.m2i2 = parent_e;
+        // C passes USER_Q (== SRV_Q) and USER_QUANTUM (== DEFAULT_USER_TIME_SLICE).
+        msg.m_payload.m2.m2i3 = crate::sched::USER_Q as i32;
+        msg.m_payload.m2.m2l1 = crate::sched::DEFAULT_USER_TIME_SLICE as i64;
 
-        // Send to SCHED server via SENDREC and wait for reply.
-        // Matching C: _taskcall(scheduler_e, SCHEDULING_START, &m)
-        // which does ipc_sendrec / SENDREC.
+        // Matching C: _taskcall(scheduler_e, SCHEDULING_START, &m).
         unsafe {
             minix_rt::syscall2(
                 sendrec_call,
@@ -4391,16 +4408,13 @@ pub fn pm_server_main() {
         init_proc();
         unsafe { init_boot_procs(kernel_image()) };
 
-        // NOTE: sched_init() is NOT called. Boot processes never have
-        // RTS_NO_QUANTUM set, and forked children get their quantum
-        // cleared by handle_vfs_reply's direct SYS_SCHEDULE call.
-        // The SCHED server is loaded but its IPC-based scheduling
-        // init (SCHEDULING_START handshake) deadlocks because PM and
-        // SCHED both use priority 5 (same queue) and the sched_init
-        // SENDREC cycle is interruptible by other processes.
-        //
-        // When the privilege and priority system is properly wired
-        // (PM higher than USER_Q), this can be restored.
+        // `sched_init()` is parked, not removed. Handing init to SCHED at boot is
+        // the milestone-2 handshake, and it is correct in isolation, but it wedges
+        // the boot downstream: init being SCHED-scheduled stalls a fork in VM's
+        // `pt_new_for_fork` (`pm` RECEIVING from `vm`, `vm` runnable in that copy,
+        // `init` RECEIVING from `pm`). The SCHED-side fixes (SEND reply,
+        // `accept_message`, `SCHED_PROC_NR`, `is_system_proc`, INHERIT) stay and are
+        // dormant until that wedge is root-caused; see `.notes/sched_placement.md`.
 
         // Syscall numbers for IPC (from minix-std):
         //   RECEIVE_CALL = 47: receive(src, &mut msg) → sender endpoint
@@ -5457,6 +5471,23 @@ mod tests {
                     entry.proc_nr
                 );
             }
+        }
+    }
+
+    /// C's `sef_cb_init_fresh` gives INIT itself as its parent, RS's parent is INIT, and every
+    /// other system process's parent is RS. SCHED's `do_start_scheduling` needs INIT's parent to
+    /// equal its endpoint to take it over as the first scheduled process.
+    #[test]
+    fn test_init_boot_procs_sets_parents() {
+        init_proc_with_boot_image();
+        unsafe {
+            let base = MPROC.as_ptr();
+            let init = &*base.add(arch_common::com::INIT_PROC_NR as usize);
+            assert_eq!(init.mp_parent, arch_common::com::INIT_PROC_NR);
+            let rs = &*base.add(arch_common::com::RS_PROC_NR as usize);
+            assert_eq!(rs.mp_parent, arch_common::com::INIT_PROC_NR);
+            let vfs = &*base.add(arch_common::com::VFS_PROC_NR as usize);
+            assert_eq!(vfs.mp_parent, arch_common::com::RS_PROC_NR);
         }
     }
 
