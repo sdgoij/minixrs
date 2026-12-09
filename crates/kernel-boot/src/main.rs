@@ -1352,17 +1352,24 @@ unsafe fn syscall_handler_body(saved: *const u64) {
             arch_x86_64::cpulocals::set_cpulocal_proc_ptr(next as *mut core::ffi::c_void);
             arch_x86_64::asm::restore(next as *const u8);
         } else {
-            // Same process: deliver pending message before returning.
-            let delivered = unsafe { deliver_msg(rp) };
-            // deliver_msg writes the source endpoint to p_reg[0] via
-            // write_retval, but syscall_entry returns RAX by popping from
-            // the kernel stack (saved[0]), NOT from p_reg[0].  The dispatch
-            // result written to saved[0] at line 582 is the syscall return
-            // value (0=OK), not the message source endpoint.  Overwrite
-            // saved[0] so the pop chain returns the correct value.
-            if delivered >= 0 {
-                core::ptr::write_volatile(saved as *mut u64, delivered as u64);
-            }
+            // The scheduler returned this CPU's own `rp`: it blocked here and
+            // a wake on another CPU made it runnable again (or it was
+            // preempted and re-picked). `p_reg` is authoritative. Whoever
+            // woke it wrote the syscall's answer there (`mini_send`'s direct
+            // delivery stores the sender endpoint, `mini_notify` stores 0);
+            // if nothing woke it, `p_reg` still holds this call's dispatch
+            // result. `saved[0]` does not: for a RECEIVE that blocked it is
+            // OK, which names PM as the sender, so a server resuming through
+            // the pop chain would answer PM and the real client would wait
+            // forever (KNOWN_ISSUES item 97b). Exec's replaced frame needs
+            // `restore` for the same reason: only `p_reg`/`p_cr3` carry the
+            // new entry.
+            let _ = unsafe { deliver_msg(rp) };
+            (*rp).p_misc_flags.fetch_and(
+                !kernel::proc::MiscFlags::CONTEXT_SET.bits(),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            arch_x86_64::asm::restore(rp as *const u8);
         }
     }
 }

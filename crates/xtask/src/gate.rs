@@ -1271,6 +1271,15 @@ fn table() -> Vec<Gate> {
             ),
             "smp-exec: two CPU-bound children advanced a shared counter under -smp 2 ({arch})",
         ),
+        g_cpus(
+            2,
+            "smp-ipc",
+            ALL,
+            Seconds::Fixed(120),
+            EMBEDDED_256,
+            smoke_markers("tools/smoke/smp-ipc.tsv", &["SMP: AP user entry"]),
+            "smp-ipc: a VFS client on an AP completed its round trips under -smp 2 ({arch})",
+        ),
     ];
 
     gates.into_iter().map(with_prepare).collect()
@@ -1365,6 +1374,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("smp-tlb", "x86"),
     ("smp-timer", "x86"),
     ("smp-exec", "x86"),
+    ("smp-ipc", "x86"),
     ("fork", "x86"),
     ("waitid", "x86"),
     ("cabi", "x86"),
@@ -1392,6 +1402,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("smp-tlb", "riscv64"),
     ("smp-timer", "riscv64"),
     ("smp-exec", "riscv64"),
+    ("smp-ipc", "riscv64"),
     ("fork", "riscv64"),
     ("waitid", "riscv64"),
     ("writeback", "riscv64"),
@@ -1410,6 +1421,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("smp-ipi", "aarch64"),
     ("smp-timer", "aarch64"),
     ("smp-exec", "aarch64"),
+    ("smp-ipc", "aarch64"),
     ("fork", "aarch64"),
     ("waitid", "aarch64"),
     ("writeback", "aarch64"),

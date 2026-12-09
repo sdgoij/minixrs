@@ -187,6 +187,14 @@ name = "smptest"
 path = "src/bin/smptest.rs"
 test = false
 
+# smpipc runs cycles of four VFS-bound workers; the smp-ipc gate boots it with `-smp 2` so a
+# worker on the AP can send to VFS while the BSP idles in VFS's blocked receive,
+# which is the cross-CPU resume KNOWN_ISSUES item 97b lost.
+[[bin]]
+name = "smpipc"
+path = "src/bin/smpipc.rs"
+test = false
+
 # winprobe is the user-window alias probe (KNOWN_ISSUES.md item 16): it measures whether a VA
 # the process was never given is reachable, which is a property of the fresh exec root.
 [[bin]]

@@ -63,7 +63,7 @@ supervisor runs the workspace gate after each wave.
 | SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | in progress (SMP-020c done, SMP-020d queued) |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
-| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done (host-tested; a 2-CPU userspace check waits on the AP #GP flood, KNOWN_ISSUES) |
+| SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done (host-tested; the 2-CPU userspace check now runs under `smp-exec`/`smp-ipc` after KNOWN_ISSUES items 96 and 97 resolved) |
 | SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs` | SMP-020c | queued |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
@@ -626,6 +626,27 @@ interrupts disabled on entry.
   hardcoded `available_parallelism`, a separate std PAL item. The earlier
   SMP-020a and SMP-020b rows are the schedule-IPI handshakes and keep their IDs;
   SMP-020d (SCHED `pick_cpu` and honouring the CPU hint) remains queued.
+- 2026-12-09: fixed KNOWN_ISSUES items 96 and 97, the pair that blocked x86 SMP user execution.
+  Item 96 was the AP kernel `#GP(0x10)`: `SYSCALL` leaves `SS = STAR[63:48] + 8 = 0x10`, GDT index
+  2, a DPL-3 user data descriptor, and QEMU's `iretq` DPL-validates `SS` even on a
+  same-privilege return, so the final `iretq` of `sched_ipi_entry` faulted; `syscall_entry`
+  (`crates/arch-x86_64/src/asm.rs`) now re-selects the DPL-0 kernel data selector after saving
+  `rax`. Item 97a was exec-resume: a process woken after `exec_load` resumed through the old
+  syscall pop chain, returning to the pre-exec RIP under the new CR3, so `do_exec_load_handler`
+  (`crates/kernel/src/system.rs`) holds `VMINHIBIT` across the `p_cr3`/`exec_init_regs` window and
+  the epilogue resumes the replaced frame through `restore`. Item 97b was the cross-CPU reply
+  loss: on x86 the `next == rp` epilogue returned through `saved[0]`, the blocked call's dispatch
+  result (`OK`, naming PM), instead of `p_reg`, where the waking CPU had written the sender
+  endpoint, so a server answered PM and the real client waited forever; the pre-fix `hangdump`
+  showed PM resumed in place with `frame_ret=0x8016` (the client endpoint) but `saved_ret=0`. The
+  epilogue now always resumes `next == rp` through `restore`, which loads the authoritative
+  `p_reg`/`p_cr3`. Added the `smp-ipc` gate (`cargo xtask gate smp-ipc --arch <arch>`):
+  `/bin/smpipc` (`crates/userland/src/bin/smpipc.rs`, `tools/smoke/smp-ipc.tsv`) forks four
+  VFS-bound workers per cycle under `-smp 2` so one runs on the AP while VFS idles in its blocked
+  receive on the BSP, and the completion line only prints after every round trip is answered. The
+  gate fails 5/5 without the fix. Validation on x86: `smp-exec` 3/3, `smp-ipc` green, workspace
+  tests, clippy and `just check` green; `cargo xtask gate-arches` re-runs both SMP gates on aarch64
+  and riscv64.
 
 ## SMP-014 design note
 

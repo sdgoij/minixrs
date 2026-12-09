@@ -1169,6 +1169,13 @@ pub mod syscall_abi {
     pub(crate) const SAVED_USER_RSP_OFF: usize =
         core::mem::offset_of!(crate::cpulocals::CpuLocalVars, saved_user_rsp);
 
+    /// Kernel data selector (GDT index 4, DPL 0). `SYSCALL` derives SS from STAR
+    /// and lands on the DPL-3 user data slot, so `syscall_entry` re-selects this
+    /// one; see the comment there.
+    #[cfg(target_os = "minix")]
+    const KERNEL_DS_SEL: u16 =
+        crate::segments::gsel(crate::segments::GDATA_SEL, crate::segments::SEL_KPL);
+
     /// Global pointer to the syscall C handler.
     #[unsafe(no_mangle)]
     pub static SYSCALL_HANDLER_PTR: AtomicU64 = AtomicU64::new(0);
@@ -1271,6 +1278,16 @@ pub mod syscall_abi {
             "push   rcx",
             "push   rbx",
             "push   rax",
+            // `SYSCALL` derives SS from STAR (`STAR[63:48] + 8 = 0x10`), which
+            // names GDT index 2: the DPL-3 user data descriptor. QEMU's `iretq`
+            // reloads and DPL-validates SS even for a same-privilege return, so
+            // an interrupt taken while this syscall runs would #GP with error
+            // code 0x10 (KNOWN_ISSUES item 96). rax is already saved here, so
+            // re-select the DPL-0 kernel data descriptor once; every frame
+            // pushed for the rest of this syscall then carries a selector the
+            // return will accept.
+            "mov    ax, {kernel_ds}",
+            "mov    ss, ax",
             "mov    rdi, rsp",
             "sub    rsp, 40",
             "lea    rax, [rip + {ptr}]",
@@ -1321,6 +1338,7 @@ pub mod syscall_abi {
             ptr = sym SYSCALL_HANDLER_PTR,
             kstack_top = const KERNEL_STACK_TOP_OFF,
             saved_rsp = const SAVED_USER_RSP_OFF,
+            kernel_ds = const KERNEL_DS_SEL,
         );
     }
 }

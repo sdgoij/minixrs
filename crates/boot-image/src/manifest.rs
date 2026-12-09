@@ -229,8 +229,9 @@ pub const BOOT_BINS: &[(&str, &str)] = &[
     // once per arch, because each arch's `vm_paging_fork` builds the COW mapping itself.
     ("/bin/forktest", "forktest"),
     // `/bin/smptest` forks two CPU-bound children that increment one counter in a MAP_SHARED page
-    // and checks it reached exactly twice the per-child count. `just smp-exec` boots it with
-    // `-smp 2`, so the scheduler can place one child on an AP and the AP's user-entry path runs.
+    // and checks it reached exactly twice the per-child count. `cargo xtask gate smp-exec` boots
+    // it with `-smp 2`, so the scheduler can place one child on an AP and the AP's user-entry
+    // path runs.
     ("/bin/smptest", "smptest"),
     // `/bin/winprobe` measures whether a user VA no region covers is reachable - the property
     // `KNOWN_ISSUES.md` item 16 records as unaudited, because aarch64's fresh exec root fills
@@ -242,6 +243,12 @@ pub const BOOT_BINS: &[(&str, &str)] = &[
     // and the states PM cannot report (`WSTOPPED`, `WNOWAIT`, no option at all) are refused.
     // `just test-waitid <arch>` drives it.
     ("/bin/waittest", "waittest"),
+    // `/bin/smpipc` runs sixteen cycles of four VFS-bound workers. `cargo xtask gate smp-ipc`
+    // boots it with `-smp 2` so a worker on the AP sends to VFS while the BSP idles in VFS's
+    // blocked receive, the window where a cross-CPU resume lost the sender endpoint
+    // (KNOWN_ISSUES item 97b). Appended last so it takes the highest inode and every pinned
+    // inode number above stays put.
+    ("/bin/smpipc", "smpipc"),
 ];
 
 /// What the initramfs carries: the processes the boot loader starts, by path.

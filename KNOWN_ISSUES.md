@@ -198,6 +198,15 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     `minix-libc`'s futex condvar (`crates/minix-libc/src/pthread.rs`).
     (`.notes/toolchain_in_os.md`, `tools/smoke/rustc.tsv`)
 
+98. **The minixfs builder panics on a full filesystem instead of reporting it (found 2026-12-09).**
+    When `BOOT_BINS` outgrows the configured `MINIXFS_BLOCKS`, `alloc_zone` returns a zone past
+    the image and `add_dirent` indexes `data[off + e_off..off + e_off + 4]` beyond the buffer,
+    so the builder dies with `range end index 16777220 out of range for slice of length
+    16777216` rather than a clear "filesystem full" error. Reproduced by building the riscv64
+    test image (`build-riscv64-test`, 4096 blocks = 16 MiB) after `/bin/smpipc` was added to
+    `BOOT_BINS`; the recipe now requests 8192 blocks like aarch64, but the builder still has no
+    out-of-space check. (`crates/boot-image/src/minixfs.rs`, `Justfile`)
+
 ---
 
 ## RISC-V (`[riscv]`)
@@ -333,34 +342,8 @@ from resolving, is under `# Resolved issues`.
 
 ## x86_64 (`[x86]`)
 
-96. **An AP loops in a kernel `#GP` under `-smp 2`, and its dump floods the console.**
-   Measured with QEMU `-d int` and the gdbstub: the AP takes a `#GP` with error
-   code `0x10` at the final `iretq` of `sched_ipi_entry`
-   (`crates/arch-x86_64/src/apic.rs`); `llvm-addr2line` resolves the RIP
-   `0x21BE4B` there. The frame at the fault is `RIP=syscall_handler_c`,
-   `CS=0x0008` (RPL 0, a kernel return), `RFLAGS=0x00010202`,
-   `RSP=0xFFFF80000EEC7DA0`, `SS=0x0010`. `SYSCALL` leaves `SS` at
-   `STAR[63:48] + 8 = 0x10`, which is GDT index 2, a DPL-3 user data descriptor;
-   QEMU's 64-bit `iret` pops and validates `SS` even for a same-CPL return and
-   raises `#GP(new_ss & 0xfffc) = #GP(0x10)` because `dpl(3) != rpl(0)`.
-   `exception_gpf_entry` then prints `G` plus the frame (`rust_gpf_handler`,
-   `wr_hex`) straight to COM1 without the BKL and re-enters about 190 times, so
-   the dump byte-interleaves any userspace write and breaks whole-line smoke
-   assertions. Canonicalising `SS` (for example `mov ax, 0x20; mov ss, ax` in
-   `syscall_entry`) removes the flood, but that only exposes item 97.
-   (`crates/arch-x86_64/src/apic.rs`, `crates/arch-x86_64/src/asm.rs`, `syscall_entry`)
-
-97. **With the AP surviving its first IPI under `-smp 2`, the SMP workload stalls.**
-   Applying the item-96 `SS` canonicalisation stops the `#GP` flood, but
-   `cargo xtask gate smp-exec --arch x86` then reports step 1 (`/bin/smptest`)
-   unanswered. `-d int` shows the AP time-slicing user code at VFS/VM-style
-   addresses while the BSP sits in `syscall_handler_c`'s halt loop; `hangdump`
-   shows every server blocked in `receive` (`rts=0x8`, `GETFROM=0x7bff`), `init`
-   runnable, and no `smptest`. So the earlier green `smp-exec` was passing
-   because the AP died at its first IPI, not because the AP ran the work. Next:
-   isolate whether a process placed on the AP breaks a BSP-only assumption, or a
-   cross-CPU fork/exec/IPC path deadlocks.
-   (`crates/kernel/src/sched.rs`, `crates/kernel/src/ipc.rs`, `crates/servers/src/vfs`)
+No open issues. Items 96 and 97, the AP kernel `#GP` under `-smp 2` and the SMP
+user-execution stall it masked, are under `# Resolved issues`.
 
 ---
 
@@ -3223,6 +3206,43 @@ from resolving, is under `# Resolved issues`.
 ---
 
 ## x86_64 (`[x86]`)
+
+96. **~~An AP looped in a kernel `#GP` under `-smp 2`, and its dump flooded the console~~**: FIXED
+    (2026-12-09). `SYSCALL` derives `SS` from `STAR` (`STAR[63:48] + 8 = 0x10`), which names GDT
+    index 2, the DPL-3 user data descriptor. QEMU's 64-bit `iretq` reloads and DPL-validates `SS`
+    even for a same-privilege return, so the final `iretq` of `sched_ipi_entry`
+    (`crates/arch-x86_64/src/apic.rs`) raised `#GP(new_ss & 0xfffc) = #GP(0x10)` because
+    `dpl(3) != rpl(0)`. `exception_gpf_entry` then printed `G` plus the frame straight to COM1
+    without the BKL and re-entered about 190 times, byte-interleaving any userspace write and
+    breaking whole-line smoke assertions. `syscall_entry` (`crates/arch-x86_64/src/asm.rs`) now
+    re-selects the DPL-0 kernel data selector (`KERNEL_DS_SEL`, GDT index 4) with `mov ax, ...;
+    mov ss, ax` right after saving `rax`, so every frame pushed for the rest of the syscall
+    carries a selector the return accepts. (`crates/arch-x86_64/src/asm.rs`,
+    `crates/arch-x86_64/src/apic.rs`)
+
+97. **~~With the AP surviving its first IPI under `-smp 2`, the SMP workload stalled~~**: FIXED
+    (2026-12-09). Two defects sat behind the `smp-exec` stall.
+
+    *Exec-resume.* A process woken after `exec_load` was resumed through the old syscall pop chain,
+    so `iretq` returned to the pre-exec RIP under the newly installed CR3.
+    `do_exec_load_handler` (`crates/kernel/src/system.rs`) now sets `VMINHIBIT` before
+    `exec_elf_for_target` replaces `p_seg.p_cr3` and clears it together with `RECEIVING` only after
+    `exec_init_regs` installs the new frame, so a concurrent wake cannot enqueue the target
+    mid-replacement; the epilogue then resumes the replaced frame through `restore`
+    (`crates/kernel-boot/src/main.rs`), which loads the new `p_reg`/`p_cr3`.
+
+    *Cross-CPU reply loss.* On x86 the `next == rp` epilogue returned through `saved[0]`, the blocked
+    call's dispatch result (`OK`, which names PM), instead of `p_reg`, where the waking CPU had
+    written the sender endpoint. A server resumed there answered PM and the real client waited
+    forever. The pre-fix `hangdump` capture showed PM resumed in place with `frame_ret=0x8016` (the
+    client endpoint) but `saved_ret=0`. The epilogue now always resumes `next == rp` through
+    `restore`, which loads the authoritative `p_reg`/`p_cr3`. The new `cargo xtask gate smp-ipc`
+    fails 5/5 without the fix and passes with it: `/bin/smpipc`
+    (`crates/userland/src/bin/smpipc.rs`, `tools/smoke/smp-ipc.tsv`) forks four VFS-bound workers
+    per cycle under `-smp 2` so one runs on the AP while VFS idles in its blocked receive on the
+    BSP, and the run only prints its completion line after every round trip is answered.
+    (`crates/kernel/src/system.rs`, `crates/kernel-boot/src/main.rs`,
+    `crates/userland/src/bin/smpipc.rs`)
 
 - **Piped serial input loses bytes under bursts, on the host's `-nographic` transport rather
   than in the guest (measured 2026-11-09).** QEMU's stdio chardev pushes a pipe write as one burst,

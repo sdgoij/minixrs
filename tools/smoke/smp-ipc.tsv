@@ -1,0 +1,18 @@
+# The SMP IPC scenario, driven by `cargo xtask gate smp-ipc --arch <arch>`.
+#
+# `/bin/smpipc` runs 16 fork/wait cycles. Each cycle forks four VFS-bound
+# workers, each of which does sixteen `open("/")` plus `close` round trips, and
+# prints its completion line only after every worker in every cycle has been
+# waited for. The gate boots with `-smp 2`, so while one worker runs on the BSP
+# the idle AP steals a queued sibling and a client runs on the AP while VFS
+# stays on the BSP. VFS blocks in RECEIVE between requests and the BSP has
+# nothing else to run, so it idles inside VFS's blocked syscall; the next
+# request from the AP wakes it from there. That cross-CPU resume is what
+# KNOWN_ISSUES item 97b lost: the x86 pop chain returned the blocked call's
+# dispatch result (`OK`, which names PM) instead of the sender endpoint written
+# into `p_reg`, so VFS answered PM and the real client never got its reply.
+#
+# A lost reply leaves one worker blocked in its VFS receive, so the probe's
+# `waitpid` never returns and this line never prints. The whole line is the
+# assertion, and it is not a prefix of the command.
+/bin/smpipc	smpipc: all workers completed VFS round trips

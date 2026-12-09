@@ -475,6 +475,12 @@ pub unsafe fn sys_hang_dump_handler(_caller: *mut crate::proc::Proc, _args: &[u6
                 puts(b" GETFROM=");
                 put_hex((*rp).p_getfrom_e);
             }
+            puts(b" cpu=");
+            put_hex((*rp).p_cpu as i32);
+            if !(*rp).p_caller_q.is_null() {
+                puts(b" cq=");
+                put_hex((*(*rp).p_caller_q).p_endpoint);
+            }
             if rts & RtsFlags::SLOT_FREE.bits() == 0 && rts & RtsFlags::SIGNALED.bits() != 0 {
                 puts(b" SIGNALED");
             }

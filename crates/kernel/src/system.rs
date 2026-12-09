@@ -3777,6 +3777,20 @@ pub unsafe fn do_exec_load_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZ
         // memory). The kernel does not read them: what a wasm module is cannot be known without
         // compiling it, which is the engine's job, so the kernel names the bytes and the host
         // finds out. What it does keep for itself is the frame, because argv comes out of it.
+        // Keep the target non-runnable across the address-space replacement
+        // below. It is blocked in its SENDREC to PM (RECEIVING), so it is
+        // already off the run queues; the inhibit covers the window where a
+        // concurrent wake (a reply or notification that clears RECEIVING)
+        // would otherwise make it runnable between `exec_elf_for_target`'s
+        // write of the new `p_seg.p_cr3` and its `exec_init_regs`. Such a wake
+        // leaves VMINHIBIT set, so its `if new == 0 { enqueue }` does not
+        // enqueue the target. The bit is cleared together with RECEIVING only
+        // after the new frame is installed. VFS/VM never use VMINHIBIT for an
+        // exec (it is a fork-time flag), so setting it here cannot collide.
+        (*rp)
+            .p_rts_flags
+            .fetch_or(crate::proc::RtsFlags::VMINHIBIT.bits(), Ordering::Relaxed);
+
         #[cfg(target_arch = "wasm32")]
         let loaded = {
             let image_addr = msg_read_u64(msg, EXEC_LOAD_ENTRY_OFF);
@@ -3787,6 +3801,10 @@ pub unsafe fn do_exec_load_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZ
                 || image_addr > crate::pagetable::MAX_USER_ADDRESS
                 || image_len > crate::pagetable::MAX_USER_ADDRESS
             {
+                (*rp).p_rts_flags.fetch_and(
+                    !crate::proc::RtsFlags::VMINHIBIT.bits(),
+                    Ordering::Relaxed,
+                );
                 crate::hal::free_phys_contig(frame_base, frame_pages);
                 return crate::ipc::EINVAL;
             }
@@ -3800,6 +3818,10 @@ pub unsafe fn do_exec_load_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZ
             ) {
                 Ok(l) => l,
                 Err(e) => {
+                    (*rp).p_rts_flags.fetch_and(
+                        !crate::proc::RtsFlags::VMINHIBIT.bits(),
+                        Ordering::Relaxed,
+                    );
                     crate::hal::free_phys_contig(frame_base, frame_pages);
                     return e as i32;
                 }
@@ -3817,6 +3839,10 @@ pub unsafe fn do_exec_load_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZ
         ) {
             Ok(l) => l,
             Err(e) => {
+                (*rp).p_rts_flags.fetch_and(
+                    !crate::proc::RtsFlags::VMINHIBIT.bits(),
+                    Ordering::Relaxed,
+                );
                 crate::hal::free_phys_contig(frame_base, frame_pages);
                 return e as i32;
             }
@@ -3830,12 +3856,15 @@ pub unsafe fn do_exec_load_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZ
         crate::bootwatch::note_exec((*rp).p_nr);
 
         // Make the target runnable at the new entry point: it is blocked in
-        // SENDREC to PM; clear RECEIVING and enqueue so restore() loads the
-        // new p_reg and jumps to the exec'd entry.
-        let old_rts = (*rp)
-            .p_rts_flags
-            .fetch_and(!crate::proc::RtsFlags::RECEIVING.bits(), Ordering::Relaxed);
-        if old_rts & !crate::proc::RtsFlags::RECEIVING.bits() == 0 {
+        // SENDREC to PM; clear RECEIVING and VMINHIBIT and enqueue so restore()
+        // loads the new p_reg and jumps to the exec'd entry. VMINHIBIT was set
+        // before the address-space replacement above (see that comment) and is
+        // cleared here, together with RECEIVING, so the target only becomes
+        // runnable once exec_init_regs has installed the new frame.
+        let clear = crate::proc::RtsFlags::VMINHIBIT.bits()
+            | crate::proc::RtsFlags::RECEIVING.bits();
+        let old_rts = (*rp).p_rts_flags.fetch_and(!clear, Ordering::Relaxed);
+        if old_rts & !clear == 0 {
             crate::sched::enqueue(rp);
         }
 
