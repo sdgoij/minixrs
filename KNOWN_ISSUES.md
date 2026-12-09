@@ -344,9 +344,15 @@ from resolving, is under `# Resolved issues`.
    purpose (a fatal kernel fault must not wedge the other CPUs), so the flood
    byte-interleaves any userspace write and breaks whole-line smoke assertions.
    This is why the two-CPU `nproc --all` check for SMP-020c is not a gate yet.
-   Next: resolve `0x21BE4B` against the built `kernel-boot` symbols
-   (`addr2line`/`nm`) and inspect the AP's first user-entry frame.
-   (`crates/arch-x86_64/src/asm.rs`, `rust_gpf_handler`, `exception_gpf_entry`)
+   `llvm-addr2line` resolves `0x21BE4B` to the final `iretq` of
+   `sched_ipi_entry` (`crates/arch-x86_64/src/apic.rs`), and the error code is
+   `0x10` (selector `0x10`, the kernel data segment), which is what `iretq`
+   reports when it pops a kernel `SS` on a return whose `CS` says user mode. So
+   the AP's IPI return frame is misaligned or mislabelled, not a bad instruction
+   stream. Next: a GDB session on the AP (`break *sched_ipi_entry`, watch RSP and
+   the frame's `CS`/`SS` in the pushed iretq frame) is needed; guessing a fix is
+   not appropriate.
+   (`crates/arch-x86_64/src/apic.rs`, `rust_gpf_handler`, `exception_gpf_entry`)
 
 ---
 
