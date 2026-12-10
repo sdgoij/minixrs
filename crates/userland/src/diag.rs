@@ -33,6 +33,7 @@ pub const PROBES: &[&str] = &[
     "drmctx",
     "drmexec",
     "drmblob",
+    "placehint",
 ];
 
 /// Run the probe named by `args[1]`. Returns the probe's exit code, or 2 when
@@ -62,6 +63,7 @@ pub fn dispatch(args: &[&str]) -> i32 {
         "drmctx" => crate::drmctx::drmctx(rest),
         "drmexec" => crate::drmexec::drmexec(rest),
         "drmblob" => crate::drmblob::drmblob(rest),
+        "placehint" => crate::placehint::placehint(rest),
         _ => usage(),
     }
 }

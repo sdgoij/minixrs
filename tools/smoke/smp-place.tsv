@@ -1,0 +1,21 @@
+# The SCHED placement scenario, driven by `cargo xtask gate smp-place --arch <arch>`.
+#
+# `diag placehint` forks three children that block reading a pipe. Each child
+# asks SCHED which CPU `pick_cpu` recorded for it (`SCHEDULING_QUERY`) and prints
+# `placehint: child sched_cpu=<n>`, then the parent calls `hangdump`, which shows
+# where the children actually run.
+#
+# SCHED is the placement authority: PM tells it about each fork
+# (`SCHEDULING_INHERIT`), and SCHED `pick_cpu`s the least-loaded started CPU and
+# applies it with `SYS_SCHEDULE` before the child first runs. The SCHED-side CPU
+# is not pull-steal's: SCHED chose it, the kernel only carries it out. Three
+# children are forked so `pick_cpu`'s balancing (tracked loads stay within one of
+# each other) puts at least one on the AP: one of three consecutive placements
+# always lands on the less-loaded CPU.
+#
+# The `sched_cpu=1` line is the non-vacuous assertion. Without the fork wiring
+# SCHED has no slot for the child, the query fails, and the line is absent. The
+# gate also requires the `SMP: AP user entry` marker, so a user process really
+# ran on the AP; a child's `hangdump` line (`cpu=00000001`) is the same evidence
+# in the captured log.
+diag placehint	placehint: child sched_cpu=1

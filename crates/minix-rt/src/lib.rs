@@ -49,6 +49,9 @@ pub const PM_FORK: i32 = 0x0002;
 pub const PM_WAITPID: i32 = 0x0003;
 pub const PM_EXEC: i32 = 0x000E;
 pub const PM_EXEC_NEW: i32 = 0x002B;
+/// `PM_GETEPINFO` — pid/uid/gid of an endpoint; a self-query also carries the
+/// CPU SCHED recorded for the caller in the reply's third int (`m1i3`).
+pub const PM_GETEPINFO: i32 = 45;
 
 /// SELF endpoint — send to the calling process itself.
 ///
@@ -1239,6 +1242,25 @@ pub fn sys_getmachine_processor_count() -> Option<u32> {
 #[cfg(not(target_os = "minix"))]
 pub fn sys_getmachine_processor_count() -> Option<u32> {
     None
+}
+
+/// Ask PM (via `PM_GETEPINFO`) for the CPU SCHED recorded for the caller.
+///
+/// A user process cannot call SCHED directly (the kernel's call policy does not
+/// let it), so it asks PM, which relays the question to SCHED. The request
+/// endpoint is `-1`, meaning "the caller": a user process cannot learn its own
+/// endpoint either, and PM knows the sender. Returns the CPU, or -1 when the
+/// call fails or SCHED has no slot for the caller.
+pub fn pm_sched_cpu() -> i32 {
+    let mut msg = [0u8; 64];
+    msg[4..8].copy_from_slice(&PM_GETEPINFO.to_le_bytes());
+    msg[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+    let r = unsafe { syscall2(SENDREC_CALL, PM_PROC_NR as u64, msg.as_mut_ptr() as u64) } as i32;
+    if r < 0 {
+        return -1;
+    }
+    // m1i3 (message offset 16) carries the SCHED CPU for a self-query.
+    i32::from_le_bytes([msg[16], msg[17], msg[18], msg[19]])
 }
 
 /// Invoke SYS_VIRCOPY (kernel call 15) — copy data between process address spaces.

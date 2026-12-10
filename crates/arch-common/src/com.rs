@@ -652,6 +652,11 @@ pub const SCHEDULING_START: u32 = SCHEDULING_BASE + 2;
 pub const SCHEDULING_STOP: u32 = SCHEDULING_BASE + 3;
 pub const SCHEDULING_SET_NICE: u32 = SCHEDULING_BASE + 4;
 pub const SCHEDULING_INHERIT: u32 = SCHEDULING_BASE + 5;
+/// Diagnostic placement query (this port only): a process asks SCHED which CPU
+/// `pick_cpu` recorded for it. The reply carries the CPU in `m1i1`. It is not
+/// part of the MINIX 3.3.0 ABI; it lets `diag placehint` show a child placed by
+/// SCHED's hint, independent of the kernel's pull-steal.
+pub const SCHEDULING_QUERY: u32 = SCHEDULING_BASE + 7;
 
 pub const USB_BASE: u32 = 0x1100;
 
@@ -952,6 +957,7 @@ mod tests {
         assert_eq!(SCHEDULING_BASE, 0xF00);
         assert_eq!(SCHEDULING_NO_QUANTUM, 0xF01);
         assert_eq!(SCHEDULING_INHERIT, 0xF05);
+        assert_eq!(SCHEDULING_QUERY, 0xF07);
     }
 
     #[test]

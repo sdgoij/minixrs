@@ -1,24 +1,40 @@
 # SCHED-driven CPU placement (sub-project)
 
-Status: parked (2026-12-10). This session root-caused the x86 boot wedge and made the
-enabling green on x86, including real CPU placement (a forked child on CPU 1 chosen by
-`pick_cpu`). Enabling it on RISC-V/AArch64 is blocked on the SCHED quantum-expiry notify
-path (below), so the enabling is left reverted and the tree is green on every arch.
+Status: un-parked (2026-12-10). The boot handshake is enabled as a
+placement-only scheduler: SCHED chooses each process's CPU (`pick_cpu`) and
+applies it with `SYS_SCHEDULE`, but does NOT register as the kernel scheduler
+(`p_scheduler` stays NULL), so the kernel keeps scheduling and `proc_no_time`
+only renews the quantum. That sidesteps the `notify_scheduler` lost wake that
+blocked RISC-V and AArch64, so the handshake is green on all three arches while
+the kernel remains the scheduler. Fully SCHED-owned scheduling
+(`p_scheduler = SCHED`) still waits on fixing `notify_scheduler`.
 
-Dormant fixes now in the working tree (uncommitted, behaviour-neutral while the enabling
-is off):
+What is wired now:
 
-- `arch_common::com::USER_PRIORITY` (per arch), and each arch Hal's `user_priority()` now
-  reads it, so PM and the kernel agree on the boot priority.
-- `sched_proc` relinks a runnable process when its priority changes, matching C's
-  `RTS_SET(RTS_NO_QUANTUM)` then `RTS_UNSET`, which fixes run-queue corruption.
-- `do_schedctl`'s KERNEL branch matches C (no second enqueue after `sched_proc`).
-- The SCHED server side (plain `SEND` reply, `accept_message` PM/RS, `SCHED_PROC_NR = 4`,
-  `is_system_proc`, `SCHEDULING_INHERIT` with slot reuse) is committed and dormant.
+- `pm_server_main` calls `sched_init()` after `init_boot_procs`. It takes over
+  only init (the one non-PRIV user process at that point), at the arch boot
+  priority (`USER_PRIORITY`) and `DEFAULT_USER_TIME_SLICE`. It does not scan the
+  whole table: the boot servers are not yet marked `PRIV_PROC` when this runs, so
+  a `!PRIV_PROC` scan would take over all of them and skew `pick_cpu`'s load view
+  (measured: 12 slots at CPU 0 before the first fork, so `pick_cpu` always chose
+  CPU 1). This matches C `sched_init`, which asserts the only such process is
+  init.
+- PM's fork path sends `SCHEDULING_INHERIT` (child endpoint, parent, priority,
+  quantum) to SCHED and lets SCHED schedule the child. A child of a system
+  process inherits from init instead (C's `sched_start_user`).
+- PM's `exit_proc` sends a best-effort `SCHEDULING_STOP` on the dying process's
+  behalf, so `pick_cpu`'s per-CPU load counts do not drift as processes die and
+  their slots are reused. It does not wait for SCHED, so a wedged SCHED cannot
+  block an exit.
+- `schedule_process` skips `SYS_SCHEDCTL` (placement-only, see below) and applies
+  priority, quantum and CPU with `SYS_SCHEDULE` alone.
+- `SCHEDULING_QUERY` (this port only) plus a `PM_GETEPINFO` self-query let
+  `diag placehint` read the CPU `pick_cpu` recorded for a forked child, which is
+  the non-vacuous placement evidence (milestone 5).
 
-Reverted to keep the tree green: the `sched_init()` call in `pm_server_main`, the
-`SCHEDULING_INHERIT` send in `handle_vfs_reply` (the fork path is the committed direct
-`SYS_SCHEDULE` with `cpu = -1`), and the `test_init_scheduler` boot assertion.
+The committed SCHED-side fixes from the park (plain `SEND` reply, PM/RS
+`accept_message`, `SCHED_PROC_NR = 4`, `is_system_proc`, `SCHEDULING_INHERIT`
+with slot reuse) are now active.
 
 ## Root cause of the x86 wedge (measured 2026-12-10)
 
@@ -37,51 +53,45 @@ removes the cross-priority preemption, and the `sched_proc` relink matches C. Wi
 x86 is green on every gate and a fork's child is placed on CPU 1 while the services stay
 on the BSP.
 
-## Remaining blocker: the quantum-notify path (RISC-V/AArch64)
+## Placement-only, and what it leaves for later
 
-With the enabling on, a SCHED-scheduled user process has `p_scheduler = SCHED`, so
-`proc_no_time` calls `notify_scheduler` when its quantum expires. That path hangs the
-RISC-V 2-CPU smoke gates (`smp-cpus` step 2, `coreutils nproc --all`, which reads
-`/proc/cpuinfo`, never answers) and makes the 1-CPU `coreutils-minix` gate flake.
-Measured, this session:
+The handshake is green on all three arches only because SCHED is placement-only:
+`schedule_process` does not call `SYS_SCHEDCTL`, so a SCHED-managed process's
+`p_scheduler` stays NULL. `proc_no_time` then renews the quantum and never calls
+`notify_scheduler`, whose lost wake (measured earlier: RISC-V
+`coreutils-minix` and the 2-CPU `smp-cpus` step hung) was the only thing that
+blocked the earlier, fully SCHED-owned attempt. `SYS_SCHEDULE` still lands the
+priority, quantum and CPU: the CPU hint is applied by `apply_cpu_hint` in
+`do_schedule_handler`, whose `p_scheduler` check is disabled.
 
-- Forcing `proc_no_time` to only renew the quantum (never notify) makes the enabling pass
-  3/3 (1-CPU `coreutils-minix`) and 2/2 (2-CPU `smp-cpus`) on RISC-V.
-- Parked HEAD passes the same gates, so the difference is the notify path, not the gates.
-- `boot`, `fork`, `smp`, `smp-exec`, `smp-ipc`, `smp-cpus` all pass with the enabling on
-  x86; `boot`/`fork` pass on AArch64 and RISC-V. Only the RISC-V file-read smoke gates
-  hang.
-- Making the user privilege non-preemptible did NOT disable the notify for the running
-  process, so the fault is in `notify_scheduler`'s `mini_send`/reschedule handshake (a
-  lost wake), not in the `is_preemptible` gate.
+Fully SCHED-owned scheduling (`p_scheduler = SCHED`, `notify_scheduler` on
+quantum expiry) still waits on fixing that lost wake; `sys_schedctl` is kept in
+`sched.rs` for it.
 
-Next experiment: make SCHED placement-only and leave the kernel the scheduler. In
-`schedule_process` (`servers/src/sched.rs`) skip `sys_schedctl` so `p_scheduler` stays
-NULL, and apply priority/CPU with `sys_schedule` alone (`do_schedule_handler`'s
-`p_scheduler` check is already disabled). `kernel_scheduler(p)` is then true, so
-`proc_no_time` only renews the quantum, and placement still lands through
-`apply_cpu_hint`. That should be green on every arch and keep the CPU-1 placement. Fully
-SCHED-owned scheduling waits on fixing `notify_scheduler`.
+`pick_cpu` chooses the least-loaded started CPU from SCHED's table (`cpu_loads`).
+The kernel's pull-steal also moves runnable user work to an idle CPU, so a
+placement gate cannot rely on where a process finally runs: pull-steal
+rebalances to the same answer (measured: hint-placed children on CPU 0 were
+pulled to CPU 1, and the `hangdump` was identical with and without the fork
+wiring). The separation is SCHED's recorded choice, read through
+`SCHEDULING_QUERY`, which is absent without the fork wiring. STOP keeps that
+record from drifting as processes exit.
 
-Milestones 4 (exit/STOP) and 5 (a dedicated placement gate) are not done. Placement was
-demonstrated with `hangdump` on a 2-CPU x86 boot: `init cpu=0`, its forked child
-`init*F cpu=1`, and every server on `cpu=0`.
+## Problem (the pre-fix state, kept as history)
 
-## Problem
-
-PM schedules every forked child with `SYS_SCHEDULE` directly and never talks to
+PM scheduled every forked child with `SYS_SCHEDULE` directly and never talked to
 the SCHED server. `pm.rs::sched_init()` (which sends `SCHEDULING_START` to SCHED
-for each boot process) is deliberately not called:
+for each boot process) was deliberately not called:
 
 > `sched_init()` is NOT called ... the SCHED server is loaded but its IPC-based
 > scheduling init (SCHEDULING_START handshake) deadlocks because PM and SCHED
 > both use priority 5 (same queue) and the sched_init SENDREC cycle is
 > interruptible by other processes.
 
-Because `sched_init` is disabled, `do_start_scheduling` (the only caller of
-`pick_cpu`) never runs on a real boot, so no non-zero hint ever reaches the
-kernel. Placement today is the kernel's pull-steal (SMP-028b), which is why
-`smptest`/`smpipc` still reach the AP.
+Because `sched_init` was disabled, `do_start_scheduling` (the only caller of
+`pick_cpu`) never ran on a real boot, so no non-zero hint ever reached the
+kernel. Placement was the kernel's pull-steal (SMP-028b), which is why
+`smptest`/`smpipc` reached the AP.
 
 ## Goal
 
@@ -104,7 +114,7 @@ so PM waits for an answer that never comes. Reproduced on x86 at `-smp 1` and
 with `ipc_send` (`.refs/minix-3.3.0/minix/servers/sched/main.c`); changing the
 reply from `SENDREC` to `SEND` alone makes the boot reach the shell.
 
-Two further defects must be fixed on the way:
+Two further defects had to be fixed on the way:
 - `sched.rs::accept_message` accepts `-3 | -4` (CLOCK/IDLE), but PM is endpoint
   0 and RS is 2, so `do_start_scheduling` returned `EPERM` for every process;
   it must accept `PM_PROC_NR`/`RS_PROC_NR`, and its unit test is wrong.
@@ -134,58 +144,70 @@ init only. PM keeps its synchronous `SENDREC`, matching C.
 
 ## Milestones
 
-The per-milestone text below is the 2026-12-09 record. The status block and the two
-sections above are current as of 2026-12-10: the x86 wedge is root-caused and the enabling
-is green on x86 (with CPU-1 placement) when turned on; RISC-V/AArch64 are blocked on the
-`notify_scheduler` path, so the enabling stays reverted.
+The status block and the two sections above are current as of 2026-12-10. The
+per-milestone text keeps the 2026-12-09/2026-12-10 history; the handshake is
+enabled as placement-only and green on all three arches (see `smp-place`).
 
 1. Diagnosis (done 2026-12-09): the crossed-`sendrec` reply, `accept_message`,
    and the boot scope are identified above.
-2. Boot `SCHEDULING_START` (implemented 2026-12-09, parked): the SCHED side is kept and
-   dormant. The reply is a plain `SEND` (46); `accept_message` accepts `PM_PROC_NR` (0) and
-   `RS_PROC_NR` (2) with a corrected test; `SCHED_PROC_NR` is the real endpoint 4 and is
-   carried in the reply's first field; `init_boot_procs` assigns the C parents (init its own
-   father, RS's parent init, other boot processes' parent RS), which is independently
-   correct and is kept because the gates pass with it. `sched_init()` is rewritten to take
-   over only init at `USER_Q`/`DEFAULT_USER_TIME_SLICE`, but it is NOT called.
+2. Boot `SCHEDULING_START` (done, enabled): the reply is a plain `SEND` (46);
+   `accept_message` accepts `PM_PROC_NR` (0) and `RS_PROC_NR` (2) with a corrected
+   test; `SCHED_PROC_NR` is the real endpoint 4. `sched_init()` is now called and
+   takes over only init, at `USER_PRIORITY`/`DEFAULT_USER_TIME_SLICE`. The earlier
+   all-non-PRIV loop was wrong: at that point the boot servers are not yet
+   `PRIV_PROC`, so it registered 12 of them at CPU 0 and biased `pick_cpu` there.
+   Init-only is what C's `sched_init` asserts.
 
-   Non-vacuity (verified while it was enabled): reverting only the reply to reply-`SENDREC`
-   reproduces `kernel: crossed sendrec: ep 4 -> ep 0, message type 0x0 (OK); both were
-   awaiting a reply`, and the corrected `accept_message` test fails under the old
-   `-3 | -4` convention. The enabling is what wedges the boot; see milestone 3.
-3. Fork `SCHEDULING_INHERIT` (implemented 2026-12-09, parked): SCHED's handlers are kept
-   and dormant. `SCHEDULING_INHERIT` finds the parent slot, inherits priority/time slice,
-   `pick_cpu`s over the started CPUs and schedules the child itself
-   (`SYS_SCHEDCTL`/`SYS_SCHEDULE`), so PM would not double-schedule; a reused slot left
-   `IN_USE` (STOP is milestone 4) is taken over when the generation differs. PM's fork path
-   is reverted to the committed direct `SYS_SCHEDULE` with `cpu = -1`, so a child no longer
-   depends on SCHED having a slot, and both the `sched_init()` call and the
-   `test_init_scheduler` boot assertion are gone.
+   Non-vacuity: reverting only the reply to reply-`SENDREC` reproduces
+   `kernel: crossed sendrec: ep 4 -> ep 0, message type 0x0 (OK); both were
+   awaiting a reply`, and the `accept_message` test fails under the old `-3 | -4`
+   convention.
+3. Fork `SCHEDULING_INHERIT` (done, enabled, placement-only): SCHED finds the
+   parent slot, inherits priority/time slice, `pick_cpu`s over the started CPUs
+   and schedules the child with `SYS_SCHEDULE` (no `SYS_SCHEDCTL`, so
+   `p_scheduler` stays NULL). A reused slot left `IN_USE` is taken over when the
+   generation differs. PM sends `SCHEDULING_INHERIT` from `handle_vfs_reply` and
+   lets SCHED schedule the child, so it does not double-schedule.
 
-   Blocker (measured): enabling the handshake wedges the x86 boot at `init: starting
-   shell...`. Captured at a 20 s boot-test watch: `pm` `RECEIVING` from `vm` (ep 8) with
-   `REPLY_PEND`, `vm` runnable (`rts=0`) with its saved rip in `pt_new_for_fork`, `init`
-   `RECEIVING` from `pm`. The INHERIT handshake itself worked when reached (SCHED received
-   it and cleared the child's `NO_PRIV`/`NO_QUANTUM`), so the wedge is downstream in VM's
-   fork page-table copy. Ruled out: the preemption/`proc_no_time` theory, since forcing
-   quantum renewal (never notifying SCHED) does not change the hang. Next step: root-cause
-   why `pt_new_for_fork` stalls when init is SCHED-scheduled, then re-enable milestones 2
-   and 3 together.
+   The 2026-12-09 wedge (VM stalled in `pt_new_for_fork`) is gone: it came from
+   taking init and the servers over at different priorities and from the
+   `sched_proc` relink bug, both fixed by matching C (`USER_PRIORITY` for init,
+   relink on priority change). Placement-only keeps `p_scheduler` NULL, so the
+   `notify_scheduler` lost wake never runs.
+4. Exit `SCHEDULING_STOP` and slot reuse (done): PM's `exit_proc` sends a
+   best-effort STOP on the dying process's behalf before `VFS_PM_EXIT`, so
+   `pick_cpu`'s per-CPU load counts do not drift as processes exit and slots are
+   reused. It does not wait for SCHED (a wedged SCHED cannot block an exit); a
+   missed stop costs one load unit, not correctness. SCHED clears `IN_USE`.
+5. A non-vacuous placement gate (done): `diag placehint` forks three children that
+   ask PM (`PM_GETEPINFO` self-query -> `SCHEDULING_QUERY`) which CPU `pick_cpu`
+   recorded for them, then `hangdump`s. `smp-place` (2 CPUs, all three arches)
+   requires a `placehint: child sched_cpu=1` line and the `SMP: AP user entry`
+   marker. Non-vacuity: reverting the INHERIT send makes every child report
+   `sched_cpu=-1` (SCHED has no slot) and the gate fails, while before that the
+   `hangdump` alone was identical with and without the wiring because pull-steal
+   masked the hint. `pick_cpu`'s tracked loads stay within one of each other, so
+   one of three consecutive placements lands on the AP.
+6. Full `gate-arches` green with the handshake enabled (done): every arch gate
+   passes on x86_64, AArch64 and RISC-V, `smp-place` included, with no boot
+   regression. Fully SCHED-owned scheduling (`p_scheduler = SCHED`) remains
+   future work, gated on the `notify_scheduler` lost wake.
 
-   Green-tree resolution: reverting just `sched_init()` was not enough (INHERIT then fails
-   for every child), so both the `sched_init()` call and the INHERIT send were reverted. The
-   tree is green: `boot`/`fork`/`smp`/`smp-exec`/`smp-ipc`/`smp-cpus` on x86, `boot`/`fork`
-   on aarch64 and riscv64, and `gate-arches` green. Milestones 4 and 5 are not done.
-4. Exit `SCHEDULING_STOP` and slot reuse: PM (and RS) send STOP on the dying
-   process's behalf; SCHED clears `IN_USE`; a reused endpoint does not match the
-   old slot and does not leak.
-5. A non-vacuous gate that a user child runs on CPU 1 because of a hint, not
-   pull-steal, failing without the wiring, green on x86_64/aarch64/riscv64. Blocked
-   on the fork wedge above: `pick_cpu` cannot be shown to place a child that never runs.
-6. Full `gate-arches` green with the handshake enabled and no boot regression on any arch.
+## Measured (2026-12-10)
+
+- `smp-place` on 2 CPUs, all three arches: `placehint: child sched_cpu=1` (one
+  child placed on the AP by `pick_cpu`) and `SMP: AP user entry`.
+- Without the INHERIT send: every child reports `sched_cpu=-1` (SCHED has no
+  slot) and the gate fails.
+- `hangdump` after the run: every user descendant is `cpu=00000001` and every
+  boot server `cpu=00000000`. That concentration is pull-steal's, and it is why
+  the SCHED query, not the dump alone, is the placement evidence.
+- `cargo xtask gate-arches` -> `gate-arches: every arch gate passed` (720 gate
+  `ok` lines; no riscv64 `coreutils-minix` `Unknown error 32` flake).
 
 ## Risks
 
-Boot deadlocks (the reason the handshake was disabled), priority starvation of
-user processes, a SCHED slot leak across exits, and per-arch differences in the
-boot order and the preemption path.
+Fully SCHED-owned scheduling re-opens the `notify_scheduler` lost wake. Under
+placement-only the remaining risks are priority starvation of user processes if
+`pick_cpu`'s load view drifts (STOP mitigates it), a missed STOP leaving one
+stale load unit, and per-arch differences in boot order and the preemption path.

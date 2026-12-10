@@ -62,10 +62,13 @@ const ENOSYS: i32 = -71;
 // NOTE: these match arch_common::com values: SCHEDULING_BASE = 0xF00
 const SCHEDULING_NO_QUANTUM: i32 = 0xF01;
 pub const SCHEDULING_START: i32 = 0xF02;
-const SCHEDULING_STOP: i32 = 0xF03;
+pub const SCHEDULING_STOP: i32 = 0xF03;
 const SCHEDULING_SET_NICE: i32 = 0xF04;
 pub const SCHEDULING_INHERIT: i32 = 0xF05;
 const SCHEDULING_NO_QUANTUM_NONBLOCK: i32 = 0xF06;
+/// Diagnostic placement query (this port only): the caller asks SCHED which CPU
+/// `pick_cpu` recorded for a given endpoint. See `arch_common::com::SCHEDULING_QUERY`.
+pub const SCHEDULING_QUERY: i32 = arch_common::com::SCHEDULING_QUERY as i32;
 
 // Types
 
@@ -293,6 +296,24 @@ pub unsafe fn do_start_scheduling(
     Ok(OK)
 }
 
+/// Report the CPU `pick_cpu` recorded for `endpoint`.
+///
+/// Only PM/RS may ask (the same sources that drive scheduling); a user process
+/// reaches this through `PM_GETEPINFO` on itself, since the kernel's call policy
+/// does not let a user call SCHED directly. The value is SCHED's own placement
+/// (from `SCHEDULING_START` or `SCHEDULING_INHERIT`), not the kernel's current
+/// `p_cpu`, which pull-steal may have changed since. This is the diagnostic
+/// `diag placehint` reads.
+pub unsafe fn do_query(endpoint: i32, source: i32) -> Result<u32, i32> {
+    if !accept_message(source) {
+        return Err(EPERM);
+    }
+    let proc_nr = unsafe { sched_isokendpt(endpoint)? };
+    let base = SCHED_PROC.as_ptr();
+    let rmp = unsafe { &*base.add(proc_nr) };
+    Ok(rmp.cpu)
+}
+
 /// The SCHED server's own process number, which is also its boot endpoint.
 pub const SCHED_PROC_NR: i32 = arch_common::com::SCHED_PROC_NR;
 
@@ -450,23 +471,13 @@ unsafe fn schedule_process(rmp: &SchedProc, flags: u32) -> Result<(), i32> {
         -1i32
     };
 
-    // FIRST: Register as scheduler via SYS_SCHEDCTL (kernel call 54) —
-    // matching C `do_start_scheduling` in servers/sched/schedule.c line 221.
-    // This sets p->p_scheduler = caller on the kernel's Proc struct,
-    // which makes the subsequent do_schedule_handler check pass.
-    // C: sys_schedctl(0, endpoint, 0, 0, 0) with flags=0 means
-    // SCHED server (caller) becomes the process's p_scheduler,
-    // per C MINIX do_schedctl.c: p->p_scheduler = caller.
-    // For the kernel-scheduled case, set KERNEL flag with NULL.
-    let schedctl_r = sys_schedctl(rmp.endpoint, new_prio, new_quantum, new_cpu);
-    if schedctl_r != 0 {
-        return Err(schedctl_r);
-    }
-
-    // SECOND: Call SYS_SCHEDULE (kernel call 3) to set priority/quantum
-    // and clear RTS_NO_QUANTUM. Matching C: schedule_process calls
-    // sys_schedule AFTER sys_schedctl registers us as the scheduler,
-    // so the do_schedule_handler's p_scheduler check passes.
+    // Placement-only: the kernel stays the scheduler. Skipping SYS_SCHEDCTL
+    // leaves the target's `p_scheduler` NULL, so `proc_no_time` only renews the
+    // quantum and never calls `notify_scheduler` (whose lost wake wedged RISC-V
+    // file reads under load; see `.notes/sched_placement.md`). SYS_SCHEDULE still
+    // updates the priority, quantum and CPU: the CPU hint lands through
+    // `apply_cpu_hint` in `do_schedule_handler`, whose `p_scheduler` check is
+    // disabled. `sys_schedctl` is retained for the fully SCHED-owned path.
     let schedule_r = sys_schedule(rmp.endpoint, new_prio, new_quantum, new_cpu);
     if schedule_r != 0 {
         return Err(schedule_r);
@@ -478,6 +489,11 @@ unsafe fn schedule_process(rmp: &SchedProc, flags: u32) -> Result<(), i32> {
 /// scheduler for the target. Sets p->p_scheduler = caller on the kernel
 /// Proc struct, which enables do_schedule_handler's caller check.
 /// Matching C: do_schedctl.c lines 41-42.
+///
+/// Retained for the fully SCHED-owned scheduling path (`p_scheduler = SCHED`),
+/// which waits on fixing `notify_scheduler`'s lost wake. `schedule_process` does
+/// not call it today: placement-only leaves the kernel the scheduler.
+#[allow(dead_code)]
 fn sys_schedctl(endpoint: i32, priority: i32, quantum: i32, cpu: i32) -> i32 {
     let mut msg = [0u8; 64];
     // Message layout matching do_schedctl_handler offsets.
@@ -653,6 +669,20 @@ pub fn sched_server_main() {
                         Err(e) => e,
                     }
                 }
+                SCHEDULING_QUERY => {
+                    // The reply carries the CPU in m1i1. The target endpoint is in
+                    // m2i1 (the caller is PM or RS); a process SCHED was never
+                    // told about (no START/INHERIT) has no slot, so this fails:
+                    // that is what makes `diag placehint` depend on the fork
+                    // wiring.
+                    match unsafe { do_query(msg.m_payload.m2.m2i1, src_ep) } {
+                        Ok(cpu) => {
+                            msg.m_payload.m1.m1i1 = cpu as i32;
+                            OK
+                        }
+                        Err(e) => e,
+                    }
+                }
                 SCHEDULING_SET_NICE => {
                     match unsafe {
                         do_nice(msg.m_payload.m2.m2i1, msg.m_payload.m2.m2i3 as u32, src_ep)
@@ -750,6 +780,29 @@ mod tests {
         assert!(!accept_message(-3)); // CLOCK, not PM
         assert!(!accept_message(-4)); // IDLE, not RS
         assert!(!accept_message(1));
+    }
+
+    #[test]
+    fn test_do_query_reports_recorded_cpu_and_rejects_users() {
+        let _g = setup();
+        unsafe {
+            // Simulate a placed process at slot 5, endpoint 5, on CPU 1.
+            let rmp = sched_proc_mut(5);
+            rmp.endpoint = 5;
+            rmp.cpu = 1;
+            rmp.flags = IN_USE;
+
+            // PM (the fork wiring's source) may read it: this is the placement
+            // `diag placehint` reports.
+            assert_eq!(do_query(5, arch_common::com::PM_PROC_NR), Ok(1));
+            // A user process may not query SCHED directly.
+            assert_eq!(do_query(5, 5), Err(EPERM));
+            // A process SCHED was never told about has no slot.
+            assert_eq!(
+                do_query(9, arch_common::com::PM_PROC_NR),
+                Err(EDEADEPT)
+            );
+        }
     }
 
     #[test]

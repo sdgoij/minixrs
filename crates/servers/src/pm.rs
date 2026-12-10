@@ -870,6 +870,29 @@ pub unsafe fn exit_proc(slot: usize, exit_status: i32, dump_core: bool) {
     // dropping the notification and leaving VFS's fds (pipe ends) open
     // forever.
     let endpoint = rmp.mp_endpoint;
+
+    // Clear this process from SCHED's placement table (SCHEDULING_STOP), so
+    // `pick_cpu`'s per-CPU load counts do not drift as processes die and their
+    // slots are reused. Every death passes through here; `exit_restart` and
+    // `do_waitpid` complete the exit later and can each run, so this is the one
+    // place a stop is sent exactly at the transition. The send is best-effort:
+    // SCHED is placement-only, so a missed stop costs one load unit, not
+    // correctness, and `mini_send` returns ELOCKED rather than waiting when the
+    // deadlock detector sees a cycle.
+    let mut stop_msg = Message {
+        m_source: 0,
+        m_type: crate::sched::SCHEDULING_STOP,
+        m_payload: unsafe { core::mem::zeroed() },
+    };
+    stop_msg.m_payload.m2.m2i1 = endpoint;
+    let _ = unsafe {
+        minix_rt::syscall2(
+            minix_rt::SENDREC_CALL,
+            arch_common::com::SCHED_PROC_NR as u64,
+            &mut stop_msg as *mut Message as u64,
+        )
+    };
+
     let mut vfs_msg = [0u8; 64];
     vfs_msg[VFS_MSG_TYPE_OFF..VFS_MSG_TYPE_OFF + 4]
         .copy_from_slice(&(arch_common::com::VFS_PM_EXIT as i32).to_le_bytes());
@@ -3214,23 +3237,75 @@ pub unsafe fn handle_sysuname(caller_slot: usize, msg: &mut Message) -> i32 {
     n as i32
 }
 
+/// Ask SCHED which CPU `pick_cpu` recorded for `ep` (PM -> SCHED). Returns the
+/// CPU, or -1 on any failure. PM is an allowed SCHED caller, which is why this
+/// relay exists: a user process cannot call SCHED itself.
+#[cfg(target_os = "minix")]
+unsafe fn sched_cpu_of(ep: i32) -> i32 {
+    let mut msg = Message {
+        m_source: 0,
+        m_type: crate::sched::SCHEDULING_QUERY,
+        m_payload: unsafe { core::mem::zeroed() },
+    };
+    msg.m_payload.m2.m2i1 = ep;
+    // SENDREC; SCHED answers with a plain SEND, so PM's receive half does not
+    // cross SCHED's next receive.
+    let r = unsafe {
+        minix_rt::syscall2(
+            48, // SYS_SENDREC
+            arch_common::com::SCHED_PROC_NR as u64,
+            &mut msg as *mut Message as u64,
+        )
+    } as i32;
+    if r < 0 || msg.m_type != OK {
+        return -1;
+    }
+    unsafe { msg.m_payload.m1.m1i1 }
+}
+
 /// Handler for PM_GETEPINFO — pid/uid/gid of the process at `endpt`.
 ///
 /// Matching C: `do_getepinfo()` in `servers/pm/misc.c`. Request:
 /// endpt@m1i1. Reply: uid@m1i1, gid@m1i2, and the pid as the reply
 /// m_type (C returns `rmp->mp_pid`).
 ///
+/// A self-query also carries the CPU SCHED recorded for the caller in
+/// m1i3 (`diag placehint` reads it). This port only: a cross-process query
+/// leaves it at -1, so existing callers and `eptest` are unchanged.
+///
 /// # Safety
 ///
-/// `_caller_slot` must be a valid, in-use process slot; `msg` must point
+/// `caller_slot` must be a valid, in-use process slot; `msg` must point
 /// to a valid message buffer.
-pub unsafe fn handle_getepinfo(_caller_slot: usize, msg: &mut Message) -> i32 {
-    let ep = unsafe { msg.m_payload.m1.m1i1 };
+pub unsafe fn handle_getepinfo(caller_slot: usize, msg: &mut Message) -> i32 {
+    let caller_ep = unsafe { (*MPROC.as_ptr().add(caller_slot)).mp_endpoint };
+    // `-1` is the "this process" sentinel: a caller that does not know its own
+    // endpoint (it cannot call SYS_GETINFO; the user privilege's call mask does
+    // not allow it) asks about itself. `diag placehint` uses it.
+    let mut ep = unsafe { msg.m_payload.m1.m1i1 };
+    if ep == -1 {
+        ep = caller_ep;
+    }
     match unsafe { pm_isokendpt(ep) } {
         Some(slot) => {
             let rmp = unsafe { &*MPROC.as_ptr().add(slot) };
             msg.m_payload.m1.m1i1 = rmp.mp_effuid;
             msg.m_payload.m1.m1i2 = rmp.mp_effgid;
+            // Only a self-query reports the placement: a process may learn its
+            // own CPU but not another's, and it keeps eptest's cross queries
+            // from each triggering a PM -> SCHED round trip.
+            #[cfg(target_os = "minix")]
+            let placed = if ep == caller_ep {
+                unsafe { sched_cpu_of(ep) }
+            } else {
+                -1
+            };
+            #[cfg(not(target_os = "minix"))]
+            let placed = {
+                let _ = caller_ep;
+                -1
+            };
+            msg.m_payload.m1.m1i3 = placed;
             rmp.mp_pid
         }
         None => ESRCH,
@@ -4213,61 +4288,61 @@ pub unsafe fn handle_vfs_reply(_vfs_ep: i32, msg: &mut Message) {
 
     match call_nr as u32 {
         arch_common::com::VFS_PM_FORK_REPLY => {
-            // Step 1: Reply to parent FIRST so parent is ready to
-            // handle waitpid before the child is scheduled.
             let parent_slot = rmp.mp_parent;
-            if parent_slot >= 0 && (parent_slot as usize) < NR_PROCS {
-                let parent_rmp = unsafe { &*base.add(parent_slot as usize) };
-                if parent_rmp.mp_flags & IN_USE != 0 {
-                    let mut parent_reply = [0u8; 64];
-                    parent_reply[VFS_MSG_TYPE_OFF..VFS_MSG_TYPE_OFF + 4]
-                        .copy_from_slice(&OK.to_le_bytes());
-                    parent_reply[VFS_M7_I1_OFF..VFS_M7_I1_OFF + 4]
-                        .copy_from_slice(&rmp.mp_pid.to_le_bytes());
-                    let zero: i32 = 0;
-                    parent_reply[VFS_M7_I2_OFF..VFS_M7_I2_OFF + 4]
-                        .copy_from_slice(&zero.to_le_bytes());
-                    // Non-blocking, and a failure has nowhere to go: the parent is waiting on this
-                    // reply, so a failed send is a parent that never resumes, and PM has no channel
-                    // to report that on (see the drop path in `pm_server_main`). The send cannot
-                    // block PM itself, which is why the port uses SENDNB here rather than a reply.
-                    unsafe {
-                        minix_rt::syscall2(
-                            minix_rt::SENDNB_CALL,
-                            parent_rmp.mp_endpoint as u64,
-                            parent_reply.as_ptr() as u64,
-                        );
-                    }
-                }
-            }
+            let child_pid = rmp.mp_pid;
 
-            // Schedule the child (matching C: sched_start_user).
-            // This clears RTS_NO_QUANTUM on the child and enqueues it. The priority is
-            // -1 ("keep what the fork gave it"): `SYS_FORK` copied the parent's Proc, so the
-            // child already carries the parent's priority, and overwriting it here put every
-            // child of the shell on queue 0, above all the servers. A user thread spinning in
-            // `Backoff::spin_heavy` then starved VM and its own page fault never resolved
-            // (`KNOWN_ISSUES` item 63).
-            let mut sched_msg = [0u8; 64];
-            sched_msg[8..12].copy_from_slice(&proc_e.to_le_bytes()); // endpoint
-            sched_msg[12..16].copy_from_slice(&200i32.to_le_bytes()); // quantum (ticks)
-            sched_msg[16..20].copy_from_slice(&(-1i32).to_le_bytes()); // priority: inherited
-            // CPU: -1 ("keep"). PM is not the placement authority: the child inherits the
-            // parent's `p_cpu`, and placement is SCHED's job (`pick_cpu`). Naming a CPU here
-            // would override that and pin every child of a process that reached an AP.
-            sched_msg[20..24].copy_from_slice(&(-1i32).to_le_bytes());
-            let sched_result = minix_rt::kernel_call(3, &mut sched_msg);
-            if sched_result != 0 {
-                // Scheduling failed — tear down child (matching C).
-                unsafe {
-                    free_proc(proc_n);
-                };
-                // (parent already received the OK reply above, will see
-                //  no child or get SIGCHLD when child_free happens)
+            // Ask SCHED to schedule the child (C's `sched_start_user`): SCHED
+            // inherits the parent's priority and time slice, picks the CPU and
+            // applies it with SYS_SCHEDULE. SCHED is placement-only, so it must
+            // not also set `p_scheduler`. A system process has no SCHED slot to
+            // inherit from, so its child inherits from init instead (C's
+            // `sched_start_user` and the `mp_scheduler == SCHED` fix-up for a
+            // `PRIV_PROC` parent in `do_fork`).
+            let init_e = unsafe { (*base.add(arch_common::com::INIT_PROC_NR as usize)).mp_endpoint };
+            let inherit_from = if parent_slot >= 0 && (parent_slot as usize) < NR_PROCS {
+                let parent_rmp = unsafe { &*base.add(parent_slot as usize) };
+                if parent_rmp.mp_flags & PRIV_PROC != 0 {
+                    init_e
+                } else {
+                    parent_rmp.mp_endpoint
+                }
             } else {
-                // Step 3: Reply to child with OK (matching C: reply(proc_n, OK)).
-                // The child is waiting in the RECEIVING half of the SENDREC it inherited from the
-                // parent, and this send is what enqueues it for the first time.
+                init_e
+            };
+
+            let mut sched_msg = Message {
+                m_source: 0,
+                m_type: crate::sched::SCHEDULING_INHERIT,
+                m_payload: unsafe { core::mem::zeroed() },
+            };
+            sched_msg.m_payload.m2.m2i1 = proc_e;
+            sched_msg.m_payload.m2.m2i2 = inherit_from;
+            // The child's nice ceiling: the arch user priority, so
+            // `balance_queues` never pulls it above the queue it inherited
+            // (C passes USER_Q, which equals C's SRV_Q).
+            sched_msg.m_payload.m2.m2i3 = arch_common::com::USER_PRIORITY as i32;
+            sched_msg.m_payload.m2.m2l1 = crate::sched::DEFAULT_USER_TIME_SLICE as i64;
+            // SENDREC, matching C's `_taskcall`. SCHED answers with a plain
+            // SEND, so PM's receive half does not cross SCHED's next receive.
+            // The call returns the sender endpoint when the send and receive
+            // succeed; the status is in the reply's `m_type`, and a negative
+            // return is an IPC failure with no reply.
+            let send_ret = unsafe {
+                minix_rt::syscall2(
+                    48, // SYS_SENDREC
+                    arch_common::com::SCHED_PROC_NR as u64,
+                    &mut sched_msg as *mut Message as u64,
+                )
+            } as i32;
+            let sched_result = if send_ret < 0 { send_ret } else { sched_msg.m_type };
+
+            if sched_result != OK {
+                // Scheduling failed: tear the child down and fail the fork (C).
+                unsafe { free_proc(proc_n) };
+            } else {
+                // Wake the child (C: `reply(proc_n, OK)`). It waits in the
+                // receive half of the SENDREC it inherited from the parent, and
+                // this send is what enqueues it on the CPU SCHED chose.
                 #[cfg(not(target_arch = "riscv64"))]
                 {
                     let mut child_reply = [0u8; 64];
@@ -4280,6 +4355,32 @@ pub unsafe fn handle_vfs_reply(_vfs_ep: i32, msg: &mut Message) {
                             child_reply.as_ptr() as u64,
                         )
                     };
+                }
+            }
+
+            // Wake the parent last (C replies to the child, then the parent):
+            // the pid on success, -1 on failure. The parent is blocked on its
+            // fork, so a failed send has nowhere to go.
+            if parent_slot >= 0 && (parent_slot as usize) < NR_PROCS {
+                let parent_rmp = unsafe { &*base.add(parent_slot as usize) };
+                if parent_rmp.mp_flags & IN_USE != 0 {
+                    let mut parent_reply = [0u8; 64];
+                    let status = if sched_result == OK { OK } else { -1 };
+                    parent_reply[VFS_MSG_TYPE_OFF..VFS_MSG_TYPE_OFF + 4]
+                        .copy_from_slice(&status.to_le_bytes());
+                    let pid = if sched_result == OK { child_pid } else { -1 };
+                    parent_reply[VFS_M7_I1_OFF..VFS_M7_I1_OFF + 4]
+                        .copy_from_slice(&pid.to_le_bytes());
+                    let zero: i32 = 0;
+                    parent_reply[VFS_M7_I2_OFF..VFS_M7_I2_OFF + 4]
+                        .copy_from_slice(&zero.to_le_bytes());
+                    unsafe {
+                        minix_rt::syscall2(
+                            minix_rt::SENDNB_CALL,
+                            parent_rmp.mp_endpoint as u64,
+                            parent_reply.as_ptr() as u64,
+                        );
+                    }
                 }
             }
         }
@@ -4338,8 +4439,15 @@ pub unsafe fn handle_vfs_reply(_vfs_ep: i32, msg: &mut Message) {
 /// At boot the only process that needs a user-space scheduler is init: every
 /// other boot process is a system process managed by RS, and every later user
 /// process descends from init. So this sends one SCHEDULING_START for init, at
-/// its existing queue priority (`USER_Q`) and quantum. The CPU is SCHED's
+/// the arch's boot priority (`USER_PRIORITY`) and the default user quantum.
+/// C's `sched_init` passes `USER_Q`, which equals C's `SRV_Q`, so its boot
+/// servers and init share a queue; this port's SCHED `USER_Q` is a different
+/// number, so passing it would raise init above the servers. The CPU is SCHED's
 /// `pick_cpu`, which pins init to the BSP because init's parent is itself.
+///
+/// SCHED is placement-only (see `sched.rs::schedule_process`): it applies this
+/// priority and picks the CPU, but does not set `p_scheduler`, so the kernel
+/// stays the scheduler.
 ///
 /// Uses SENDREC, as C's `_taskcall` does. SCHED answers with a plain SEND, so
 /// PM's receive half takes the reply without crossing SCHED's next receive.
@@ -4353,41 +4461,43 @@ pub unsafe fn sched_init() {
     let sched_ep = arch_common::com::SCHED_PROC_NR;
     let sendrec_call: u64 = 48; // SYS_SENDREC
 
-    for slot in 0..NR_PROCS {
-        let rmp = unsafe { &*base.add(slot) };
-        // Only non-system (user) processes are SCHED's to take over.
-        if rmp.mp_flags & IN_USE == 0 || rmp.mp_flags & PRIV_PROC != 0 {
-            continue;
-        }
-        // C asserts the only such process is init and that its parent is
-        // itself; `init_boot_procs` sets that.
-        let parent_e = if rmp.mp_parent >= 0 && (rmp.mp_parent as usize) < NR_PROCS {
-            unsafe { (*base.add(rmp.mp_parent as usize)).mp_endpoint }
-        } else {
-            rmp.mp_endpoint
-        };
+    // Only init. Every other boot process is a system process managed by RS, and
+    // every later user process descends from init. A whole-table scan is wrong
+    // here: when this runs the boot servers have not yet been marked PRIV_PROC
+    // (RS promotes them later), so a `!PRIV_PROC` filter would take over all of
+    // them and skew SCHED's per-CPU load counts. C asserts the same shape: the
+    // only IN_USE non-PRIV process is init, with itself as parent.
+    let slot = arch_common::com::INIT_PROC_NR as usize;
+    let rmp = unsafe { &*base.add(slot) };
+    if rmp.mp_flags & IN_USE == 0 || rmp.mp_flags & PRIV_PROC != 0 {
+        return;
+    }
 
-        // SCHEDULING_START with m2i1 = endpoint, m2i2 = parent,
-        // m2i3 = max priority, m2l1 = quantum.
-        let mut msg = Message {
-            m_source: 0,
-            m_type: crate::sched::SCHEDULING_START,
-            m_payload: unsafe { core::mem::zeroed() },
-        };
-        msg.m_payload.m2.m2i1 = rmp.mp_endpoint;
-        msg.m_payload.m2.m2i2 = parent_e;
-        // C passes USER_Q (== SRV_Q) and USER_QUANTUM (== DEFAULT_USER_TIME_SLICE).
-        msg.m_payload.m2.m2i3 = crate::sched::USER_Q as i32;
-        msg.m_payload.m2.m2l1 = crate::sched::DEFAULT_USER_TIME_SLICE as i64;
+    // init is its own parent; `init_boot_procs` set that (C asserts it).
+    let parent_e = rmp.mp_endpoint;
 
-        // Matching C: _taskcall(scheduler_e, SCHEDULING_START, &m).
-        unsafe {
-            minix_rt::syscall2(
-                sendrec_call,
-                sched_ep as u64,
-                &mut msg as *mut Message as u64,
-            );
-        }
+    // SCHEDULING_START with m2i1 = endpoint, m2i2 = parent,
+    // m2i3 = max priority, m2l1 = quantum.
+    let mut msg = Message {
+        m_source: 0,
+        m_type: crate::sched::SCHEDULING_START,
+        m_payload: unsafe { core::mem::zeroed() },
+    };
+    msg.m_payload.m2.m2i1 = rmp.mp_endpoint;
+    msg.m_payload.m2.m2i2 = parent_e;
+    // C passes USER_Q (== SRV_Q) and USER_QUANTUM (== DEFAULT_USER_TIME_SLICE).
+    // `USER_PRIORITY` is where this arch's boot processes already run, which
+    // is what C's SRV_Q == USER_Q gives it; see the constant's comment.
+    msg.m_payload.m2.m2i3 = arch_common::com::USER_PRIORITY as i32;
+    msg.m_payload.m2.m2l1 = crate::sched::DEFAULT_USER_TIME_SLICE as i64;
+
+    // Matching C: _taskcall(scheduler_e, SCHEDULING_START, &m).
+    unsafe {
+        minix_rt::syscall2(
+            sendrec_call,
+            sched_ep as u64,
+            &mut msg as *mut Message as u64,
+        );
     }
 }
 
@@ -4408,13 +4518,11 @@ pub fn pm_server_main() {
         init_proc();
         unsafe { init_boot_procs(kernel_image()) };
 
-        // `sched_init()` is parked, not removed. Handing init to SCHED at boot is
-        // the milestone-2 handshake, and it is correct in isolation, but it wedges
-        // the boot downstream: init being SCHED-scheduled stalls a fork in VM's
-        // `pt_new_for_fork` (`pm` RECEIVING from `vm`, `vm` runnable in that copy,
-        // `init` RECEIVING from `pm`). The SCHED-side fixes (SEND reply,
-        // `accept_message`, `SCHED_PROC_NR`, `is_system_proc`, INHERIT) stay and are
-        // dormant until that wedge is root-caused; see `.notes/sched_placement.md`.
+        // Hand init to SCHED (C's `sched_init`): the only non-system boot
+        // process, at `USER_PRIORITY`, so a forked child inherits a scheduler
+        // and SCHED chooses its CPU. SCHED is placement-only, so the kernel
+        // stays the scheduler and the quantum-notify path never runs.
+        unsafe { sched_init() };
 
         // Syscall numbers for IPC (from minix-std):
         //   RECEIVE_CALL = 47: receive(src, &mut msg) → sender endpoint

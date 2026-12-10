@@ -79,6 +79,11 @@ pub mod procfsprobe;
 /// measured without a tool's own buffering in the way (`KNOWN_ISSUES.md` item 60).
 pub mod filereadprobe;
 
+/// The SCHED placement probe — `diag placehint`: forks two pipe-blocked
+/// children and dumps every process's CPU, so the `smp-place` gate can read a
+/// child placed on the AP by SCHED's INHERIT hint, not by pull-steal.
+pub mod placehint;
+
 /// When >= 0, all `write_out` calls are routed through this fd (via VFS)
 /// instead of the kernel's serial shortcut on fd 1. Set by the shell's
 /// redirect child after `fork`, so it is process-private.
