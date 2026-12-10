@@ -16,6 +16,29 @@ pub const HARDWARE: Endpoint = KERNEL;
 pub const MAX_NR_TASKS: u32 = 1023;
 pub const NR_TASKS: u32 = 5;
 
+/// The scheduling queue a boot process starts on, shared by the kernel's boot
+/// code and PM.
+///
+/// C 3.3.0 starts a boot process at `SRV_Q` and hands init to SCHED at
+/// `USER_Q`, and defines `SRV_Q == USER_Q`, so taking init over does not change
+/// its queue. This port's `USER_Q` (the SCHED server's default user queue) is a
+/// different number, so taking init over at that queue would promote it above
+/// the servers. A promoted init or child preempts a server, and the preemption
+/// path dequeues the server, draining the run queue. PM therefore starts init
+/// at this same value: the arch's existing boot priority.
+#[cfg(target_arch = "x86_64")]
+pub const USER_PRIORITY: u32 = 7;
+#[cfg(target_arch = "aarch64")]
+pub const USER_PRIORITY: u32 = 5;
+#[cfg(target_arch = "riscv64")]
+pub const USER_PRIORITY: u32 = 5;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+)))]
+pub const USER_PRIORITY: u32 = 7;
+
 pub const PM_PROC_NR: Endpoint = 0;
 pub const VFS_PROC_NR: Endpoint = 1;
 pub const RS_PROC_NR: Endpoint = 2;

@@ -1,32 +1,71 @@
 # SCHED-driven CPU placement (sub-project)
 
-Status: parked (2026-12-09). Milestones 2 and 3 are implemented on the SCHED side and in
-PM, but enabling them (calling `pm.rs::sched_init()` and sending `SCHEDULING_INHERIT` on
-fork) wedges the boot, so the enabling is reverted and the tree is green. What remains is
-the enablement, dormant:
+Status: parked (2026-12-10). This session root-caused the x86 boot wedge and made the
+enabling green on x86, including real CPU placement (a forked child on CPU 1 chosen by
+`pick_cpu`). Enabling it on RISC-V/AArch64 is blocked on the SCHED quantum-expiry notify
+path (below), so the enabling is left reverted and the tree is green on every arch.
 
-- Kept and correct (SCHED-side, harmless until enabled): the plain `SEND` reply,
-  `accept_message` accepting `PM_PROC_NR`/`RS_PROC_NR`, `SCHED_PROC_NR = 4`,
-  `is_system_proc` comparing `RS_PROC_NR` (2), the `SCHEDULING_INHERIT` handling with its
-  slot-reuse generation check, and the boot-process parent assignment matching C.
-- Reverted to keep the boot green: the `sched_init()` call in `pm_server_main`, the
-  `SCHEDULING_INHERIT` send in `handle_vfs_reply` (the fork path is back to the committed
-  direct `SYS_SCHEDULE` with `cpu = -1`), and the `test_init_scheduler` boot assertion.
+Dormant fixes now in the working tree (uncommitted, behaviour-neutral while the enabling
+is off):
 
-The blocker: with init SCHED-scheduled, the x86 boot stops at `init: starting shell...`.
-Captured at a 20 s boot-test watch: `pm` `RECEIVING` from `vm` (ep 8) with `REPLY_PEND`,
-`vm` runnable (`rts=0`) with its saved rip in `pt_new_for_fork`, `init` `RECEIVING` from
-`pm`. Ruled out: the preemption/`proc_no_time` theory, since temporarily forcing
-`proc_no_time` to only renew the quantum (never call `notify_scheduler`) does not change
-the hang. The INHERIT handshake itself works when reached (SCHED receives it and clears
-the child's `NO_PRIV`/`NO_QUANTUM`), so the next step is to root-cause why VM's fork
-page-table copy (`pt_new_for_fork`) stalls when init is SCHED-scheduled. Milestones 4
-(exit/STOP) and 5 (placement gate) are not done. The driver mechanism already landed in
-`1e736259` (SMP-020d):
-SCHED `pick_cpu` chooses the least-loaded allowed CPU, the kernel honours a CPU
-hint through `resolve_cpu_hint`/`apply_cpu_hint`, and PM passes `cpu = -1`
-("keep") on fork. What is missing is a caller that actually asks SCHED to place a
-process.
+- `arch_common::com::USER_PRIORITY` (per arch), and each arch Hal's `user_priority()` now
+  reads it, so PM and the kernel agree on the boot priority.
+- `sched_proc` relinks a runnable process when its priority changes, matching C's
+  `RTS_SET(RTS_NO_QUANTUM)` then `RTS_UNSET`, which fixes run-queue corruption.
+- `do_schedctl`'s KERNEL branch matches C (no second enqueue after `sched_proc`).
+- The SCHED server side (plain `SEND` reply, `accept_message` PM/RS, `SCHED_PROC_NR = 4`,
+  `is_system_proc`, `SCHEDULING_INHERIT` with slot reuse) is committed and dormant.
+
+Reverted to keep the tree green: the `sched_init()` call in `pm_server_main`, the
+`SCHEDULING_INHERIT` send in `handle_vfs_reply` (the fork path is the committed direct
+`SYS_SCHEDULE` with `cpu = -1`), and the `test_init_scheduler` boot assertion.
+
+## Root cause of the x86 wedge (measured 2026-12-10)
+
+Boot processes start at `user_priority()` (x86: 7), but `sched_init` handed init to SCHED
+at `USER_Q` (5), so a user process outranked the servers. Two defects then bit:
+
+- `sched_proc` changed a linked process's `p_priority` without unlinking it from its old
+  bucket, orphaning every process behind it in that queue. That is the measured wedge: VM
+  stayed runnable with its rip in `pt_new_for_fork` and was never picked again.
+- `enqueue`'s preempt path dequeued the running process while marking it `PREEMPTED`, and
+  no interrupt path re-linked it, so the run queue drained (`hangdump` showed `tty`/`mfs`
+  `rts=0x4000` and absent from `runq:`, with an empty queue).
+
+Taking init over at `USER_PRIORITY` (equal to the servers, matching C's `SRV_Q == USER_Q`)
+removes the cross-priority preemption, and the `sched_proc` relink matches C. With those,
+x86 is green on every gate and a fork's child is placed on CPU 1 while the services stay
+on the BSP.
+
+## Remaining blocker: the quantum-notify path (RISC-V/AArch64)
+
+With the enabling on, a SCHED-scheduled user process has `p_scheduler = SCHED`, so
+`proc_no_time` calls `notify_scheduler` when its quantum expires. That path hangs the
+RISC-V 2-CPU smoke gates (`smp-cpus` step 2, `coreutils nproc --all`, which reads
+`/proc/cpuinfo`, never answers) and makes the 1-CPU `coreutils-minix` gate flake.
+Measured, this session:
+
+- Forcing `proc_no_time` to only renew the quantum (never notify) makes the enabling pass
+  3/3 (1-CPU `coreutils-minix`) and 2/2 (2-CPU `smp-cpus`) on RISC-V.
+- Parked HEAD passes the same gates, so the difference is the notify path, not the gates.
+- `boot`, `fork`, `smp`, `smp-exec`, `smp-ipc`, `smp-cpus` all pass with the enabling on
+  x86; `boot`/`fork` pass on AArch64 and RISC-V. Only the RISC-V file-read smoke gates
+  hang.
+- Making the user privilege non-preemptible did NOT disable the notify for the running
+  process, so the fault is in `notify_scheduler`'s `mini_send`/reschedule handshake (a
+  lost wake), not in the `is_preemptible` gate.
+
+Next experiment: make SCHED placement-only and leave the kernel the scheduler. In
+`schedule_process` (`servers/src/sched.rs`) skip `sys_schedctl` so `p_scheduler` stays
+NULL, and apply priority/CPU with `sys_schedule` alone (`do_schedule_handler`'s
+`p_scheduler` check is already disabled). `kernel_scheduler(p)` is then true, so
+`proc_no_time` only renews the quantum, and placement still lands through
+`apply_cpu_hint`. That should be green on every arch and keep the CPU-1 placement. Fully
+SCHED-owned scheduling waits on fixing `notify_scheduler`.
+
+Milestones 4 (exit/STOP) and 5 (a dedicated placement gate) are not done. Placement was
+demonstrated with `hangdump` on a 2-CPU x86 boot: `init cpu=0`, its forked child
+`init*F cpu=1`, and every server on `cpu=0`.
 
 ## Problem
 
@@ -94,6 +133,11 @@ init only. PM keeps its synchronous `SENDREC`, matching C.
   BKL and the priority/preemption path must not livelock.
 
 ## Milestones
+
+The per-milestone text below is the 2026-12-09 record. The status block and the two
+sections above are current as of 2026-12-10: the x86 wedge is root-caused and the enabling
+is green on x86 (with CPU-1 placement) when turned on; RISC-V/AArch64 are blocked on the
+`notify_scheduler` path, so the enabling stays reverted.
 
 1. Diagnosis (done 2026-12-09): the crossed-`sendrec` reply, `accept_message`,
    and the boot scope are identified above.

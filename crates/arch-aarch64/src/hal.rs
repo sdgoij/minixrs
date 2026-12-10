@@ -944,7 +944,7 @@ pub use crate::vmparam::{
 
 /// User-space scheduling priority for boot processes.
 pub const fn user_priority() -> i8 {
-    5
+    arch_common::com::USER_PRIORITY as i8
 }
 
 /// User-space scheduling quantum for boot processes in ms.

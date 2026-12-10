@@ -1896,12 +1896,42 @@ pub unsafe fn sched_proc(rp: *mut Proc, priority: i8, quantum: i32) -> i32 {
         if quantum < 1 && quantum != -1 {
             return crate::ipc::EINVAL;
         }
+
+        // A runnable process is linked in a run queue, and the queue code finds
+        // the bucket by `p_priority`. Changing `p_priority` while it is linked
+        // would leave it in the old bucket while claiming the new priority; the
+        // next `dequeue`/`enqueue` then looks in the wrong bucket and corrupts
+        // both chains. C's `sched_proc` (kernel/system.c:640) handles this with
+        // RTS_SET(RTS_NO_QUANTUM) (dequeue) before the change and RTS_UNSET
+        // (re-enqueue) after. Do the same, but only when the priority actually
+        // changes: otherwise the process is already in the right bucket.
+        //
+        // This fired on a real boot: init is enqueued at `user_priority()` and
+        // PM's `sched_init` then sets it to `USER_Q`, which without the relink
+        // left init in the old bucket and corrupted the run queues.
+        let runnable = (*rp).p_rts_flags.load(Ordering::Relaxed) == 0;
+        let relink = runnable && priority != -1 && (priority as i32) != (*rp).p_priority as i32;
+        if relink {
+            (*rp)
+                .p_rts_flags
+                .store(RtsFlags::NO_QUANTUM.bits(), Ordering::Relaxed);
+            crate::sched::dequeue(rp);
+        }
+
         if priority != -1 {
             (*rp).p_priority = priority;
         }
         if quantum != -1 {
             (*rp).p_quantum_size_ms = quantum as u32;
             (*rp).p_cpu_time_left = crate::clock::ms_2_cpu_time(quantum as usize);
+        }
+
+        if relink {
+            // The process was runnable; the NO_QUANTUM we set above is the only
+            // flag, so clearing it makes the process runnable again. Re-link it
+            // in its new priority bucket.
+            (*rp).p_rts_flags.store(0, Ordering::Relaxed);
+            crate::sched::enqueue(rp);
         }
         OK
     }
@@ -4948,17 +4978,16 @@ pub unsafe fn do_schedctl_handler(caller: *mut Proc, msg: &mut [u8; MESSAGE_SIZE
             let cpu = msg_read_i32(msg, SCHEDCTL_CPU_OFF);
             // Apply the hint before the priority changes (see `do_schedule_handler`).
             crate::sched::apply_cpu_hint(p, cpu);
-            // Kernel becomes scheduler: set priority and quantum,
-            // matching C: sched_proc(p, priority, quantum, cpu).
-            crate::system::sched_proc(p, priority as i8, quantum);
-            (*p).p_quantum_size_ms = quantum as u32;
-            (*p).p_scheduler = core::ptr::null_mut();
-            // Clear NO_QUANTUM to start scheduling
-            (*p).p_rts_flags
-                .fetch_and(!RtsFlags::NO_QUANTUM.bits(), Ordering::Relaxed);
-            if (*p).is_runnable() {
-                crate::sched::enqueue(p);
+            // Kernel becomes scheduler: `sched_proc` sets the priority and
+            // quantum and does the dequeue/enqueue relink itself, as in C's
+            // `do_schedctl` (kernel/system/do_schedctl.c), which then only
+            // nulls `p_scheduler`. Clearing NO_QUANTUM and enqueueing again
+            // here would double-link a process `sched_proc` already re-linked.
+            let r = crate::system::sched_proc(p, priority as i8, quantum);
+            if r != OK {
+                return r;
             }
+            (*p).p_scheduler = core::ptr::null_mut();
         } else {
             // Caller becomes the scheduler
             (*p).p_scheduler = caller;

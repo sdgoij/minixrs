@@ -853,7 +853,7 @@ pub const fn user_heap_limit() -> u64 {
 }
 
 pub const fn user_priority() -> i8 {
-    7
+    arch_common::com::USER_PRIORITY as i8
 }
 
 pub const fn user_quantum_ms() -> u32 {
