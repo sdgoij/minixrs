@@ -67,6 +67,9 @@ just debug aarch64            # Build and boot with GDB server on :1234
 cargo xtask gate qemu --arch aarch64        # Run the QEMU integration tests
 cargo xtask gate boot --arch aarch64        # Run the boot tests
 
+# SMP: append `-smp 2` to the qemu-system-* line (the recipes boot one CPU);
+# `cargo xtask gate smp --arch <arch>` boots two and checks both are online.
+
 # wasm32 — the same system in a browser tab (run from a Linux host; see above)
 sh tools/wasm-browser/build.sh    # Build the artifacts and stage the page's copies of them
 sh tools/wasm-verify.sh           # Or: build and run the three check harnesses (boot/run/page)
@@ -104,6 +107,15 @@ chaining and trailing `&` background jobs. It is deliberately kept small: GNU ba
 the full shell (built by the fork's stage1 and injected as `/bin/bash`, see below), so
 the root shell does not need to grow into one.
 
+The kernel is **symmetric multiprocessing** on all three hardware arches: QEMU's
+`-smp N` brings up N CPUs (ACPI MADT and an INIT/SIPI trampoline on x86_64, PSCI
+`CPU_ON` on AArch64, SBI HSM on RISC-V64) and user processes run on all of them.
+The kernel stays one non-preemptible unit behind a recursive big kernel lock, so
+user mode is where the parallelism lives; SCHED owns placement and an idle CPU
+steals work. The userspace count agrees with the kernel: `nproc`, `sysconf` and
+`std::thread::available_parallelism` all report the started CPUs. The wasm32 and
+sim ports remain single-CPU.
+
 Images come in two forms: a self-contained ELF (kernel, initramfs and root filesystem
 embedded), and a split pair — a boot image plus a root filesystem on a virtio disk. The
 split is what carries the optional larger pieces: GNU bash, and the Mesa/libdrm GL stack,
@@ -120,6 +132,7 @@ See `.agents/skills/` for domain-specific documentation and
 
 The project is now a real toolchain target. The most recent work:
 
+- **Symmetric multiprocessing**: the kernel boots application processors on x86_64, AArch64 and RISC-V64, runs user processes on all of them, and moves work to an idle CPU. Each CPU has its own current process, idle proc, run queue and local timer; IPIs carry a schedule request or a TLB shootdown (AArch64's `tlbi ...is` broadcasts instead), and a shootdown rings only the CPUs running the target address space. The recursive big kernel lock keeps the kernel serialized, `SCHED` owns CPU placement while the kernel also pull-steals, and an idle application CPU now stops its local timer instead of waking at the tick rate. The chain is visible to userspace: `sysconf(_SC_NPROCESSORS_CONF)` and `std::thread::available_parallelism` report the started count, so `nproc` prints 2 under `-smp 2`. Eight gates boot two CPUs on the arches that support it ([Testing](#testing)); the design is [.notes/smp.md](.notes/smp.md) and the chunk tracker is [.notes/smp_workplan.md](.notes/smp_workplan.md).
 - **Doom runs**: the shareware episode through `doomgeneric` at its pinned commit, with a small platform layer (`tools/doom/doomgeneric_minix.c`) that scales 320x200 into `/dev/fb` and reads the window's keyboard through the input server's `/dev/kbd`. The attract demos play on their own; `cargo xtask gate doom --arch x86` holds the first frame to a read-back of the live mapping, and `cargo xtask gate doom-kbd --arch x86` proves a device key reaches the game ([.notes/doom.md](.notes/doom.md)).
 - **The C graphics stack runs** — libdrm and Mesa (its GLSL compiler included) build as minix **shared objects** against the port's C library and load under its own dynamic loader; a surfaceless-EGL client draws a GLES2 triangle on `softpipe`, reads it back and checks it, on all three hardware arches (`cargo xtask gate gltriangle --arch <arch>`: EGL 1.5 / GLES 3.1). The loader grew to meet it — a general-dynamic thread-local's offset word, and a cross-object `TLSDESC` descriptor on aarch64 — and it is the forcing function the C++ toolchain and `dlopen` needed; see [.notes/wayland.md](.notes/wayland.md).
 - **Bash and Mesa as releases per pin** — GNU bash is built at a pinned upstream commit, and both it and the Mesa/libdrm DSOs are published as releases keyed on the pin *and* the toolchain, so `just fetch-bash <arch>` and `just fetch-mesa <arch>` install them in seconds and CI rebuilds only when a pin moves. The stage1 toolchain already worked this way (`just fetch-stage1`); `just build-bash`/`just build-mesa` stay the authoritative builds.
@@ -281,6 +294,17 @@ MINIX 3's microkernel design is preserved:
 
 The project supports **x86_64**, **RISC-V64**, **AArch64**, and **wasm32** targets via architecture-specific crates (`arch-x86_64`, `arch-riscv64`, `arch-aarch64`, `arch-wasm32`) sharing a common core (`arch-common`).
 
+**SMP.** The three hardware arches are symmetric: every started CPU runs the same
+scheduler and can run any migratable user process. Per-CPU state holds the current
+process, run queue, idle flag and local timer, so each CPU preempts what runs on
+it, while global time advances only from the BSP's tick. Application processors
+come up through each platform's own path (ACPI MADT with an INIT/SIPI trampoline,
+PSCI `CPU_ON`, SBI HSM), and per-CPU storage plus a recursive big kernel lock keep
+the kernel serialized across them. Work reaches an idle CPU as a schedule IPI; a
+remote TLB shootdown is narrowed to the CPUs whose current process owns the
+address space, with AArch64's broadcast `tlbi ...is` covering it without an IPI.
+`arch-wasm32` and `arch-sim` implement the same interface with one CPU.
+
 On wasm32 the mapping is unusual enough to be worth stating: a *process* is a WebAssembly instance
 and an address space is its linear memory, so the "architecture" is the host. Every hardware
 boundary the other three arches implement in assembly or device registers — context switching,
@@ -315,6 +339,17 @@ See `.agents/skills/` for domain deep-dives:
   allocator, initramfs), then a userspace phase in which a test init execs a
   program from the image and the kernel requires the exec'd entry page to be
   mapped user+executable
+- **SMP:** eight gates boot the guest with `-smp 2`:
+  - `smp`: both CPUs came online and the boot suite passed
+  - `smp-ipi`: an AP acknowledged a schedule IPI
+  - `smp-tlb`: an AP acknowledged a remote TLB shootdown (x86_64 and RISC-V64; AArch64's `tlbi ...is` needs no IPI)
+  - `smp-timer`: an AP took a local timer tick and stopped it while idle
+  - `smp-exec`: two CPU-bound children advanced a shared counter
+  - `smp-place`: a forked child was placed on the AP by the SCHED hint
+  - `smp-ipc`: IPC crossed CPUs
+  - `smp-cpus`: `nproc --all` and plain `nproc` both answered 2
+
+  All of them run under `cargo xtask gate-arches`.
 - **One scenario, four targets:** `tools/smoke/scenario.tsv` is the userspace smoke
   test — a program exec'd from the image, a file written, that file read back — and all
   four targets read that one file. `cargo xtask gate image --arch <arch>` builds the shipped ELF and types

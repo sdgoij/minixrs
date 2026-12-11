@@ -1,10 +1,11 @@
 # smp.md: symmetric multiprocessing across the hardware arches
 
-Status: **Proposal, not started.** This scopes a real SMP implementation for
-`x86_64`, `riscv64` and `aarch64`, with `arch-sim` and `arch-wasm32` kept
-single-CPU behind the same interface. It is deliberately separate from the
-existing `crates/kernel/src/smp.rs` scaffolding, which ports the C data
-structures but starts no secondary CPU.
+Status: **Implemented** for `x86_64`, `riscv64` and `aarch64`, with `arch-sim`
+and `arch-wasm32` kept single-CPU behind the same interface.
+`.notes/smp_workplan.md` is the chunk tracker with the deferred list and the gate
+evidence, and `.notes/sched_placement.md` covers the SCHED placement that landed
+last. The sections below are the proposal as written, so their "current state"
+and estimates describe the starting point, not the result.
 
 The port is uniprocessor today in more places than the `CONFIG_SMP` constant
 suggests: the BKL is a no-op, per-CPU locals are one static, the scheduler
