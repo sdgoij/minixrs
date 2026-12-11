@@ -8,6 +8,11 @@
 # under `-smp 1` this step would also answer `1`. A whole-line `2` also rejects
 # the `1` a failed read would fall back to.
 #
+# `nproc` without `--all` goes through `std::thread::available_parallelism`, i.e.
+# the std PAL, which must also report the started CPU count. Under `-smp 2` that
+# step fails with `1` if the PAL is stale, so it is the end-to-end check that the
+# PAL and sysconf agree.
+#
 # The multicall is ~6 MiB of file-backed text, so its exec asks VM for many
 # pages at once. On aarch64 and riscv64 that used to wedge an idle CPU holding a
 # torn-down user address space in TTBR0/SATP (KNOWN_ISSUES item 99); the fix
@@ -22,3 +27,4 @@
 # multicall alone does not reproduce item 99; the two steps together do.
 /bin/smptest	smptest: both children advanced counter=10000000
 coreutils nproc --all	2
+coreutils nproc	2

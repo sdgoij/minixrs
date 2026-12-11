@@ -552,10 +552,9 @@ const HOST_NAME_MAX: c_long = 255;
 const SC_PHYS_PAGES: c_int = 85;
 const SC_AVPHYS_PAGES: c_int = 86;
 /// `_SC_NPROCESSORS_CONF` and `_SC_NPROCESSORS_ONLN`: both answered with the
-/// processor count from `/proc/cpuinfo`, which the fs server builds from the
-/// kernel's `GET_MACHINE`. A read failure falls back to one, the count no SMP
-/// boot can do without. std's `available_parallelism` still hardcodes one; that
-/// is a separate PAL item.
+/// processor count from `/proc/cpuinfo`. Both sysconf and std's
+/// `available_parallelism` now answer from that file, falling back to one on a
+/// read failure.
 const SC_NPROCESSORS_CONF: c_int = 83;
 const SC_NPROCESSORS_ONLN: c_int = 84;
 const OPEN_MAX: c_int = 32;
@@ -571,36 +570,13 @@ const PHYS_PAGES: c_long = 65_536;
 /// number, because the two have to agree.
 pub(crate) const CLK_TCK: i64 = 60;
 
-/// The number of online processors, from `/proc/cpuinfo`.
+/// The number of online processors, from `minix_rt::started_cpu_count`.
 ///
-/// An ordinary process cannot make the kernel `GET_MACHINE` call (it is behind
-/// `s_k_call_mask`), so this reads the procfs file the fs server builds, the
-/// same way `getloadavg` reads `/proc/loadavg`. A read failure falls back to
-/// one, the count no SMP boot can do without.
+/// That reads `/proc/cpuinfo`, which the fs server builds from the kernel's
+/// `GET_MACHINE` reply, and falls back to one when the read fails.
 #[cfg(target_os = "minix")]
 fn processors_online() -> c_long {
-    let mut buf = [0u8; 2048];
-    let mut total = 0usize;
-    let fd = match unsafe { minix_std::fs::open(b"/proc/cpuinfo", minix_std::fs::O_RDONLY, 0) } {
-        Ok(fd) => fd,
-        Err(_) => return 1,
-    };
-    loop {
-        if total >= buf.len() {
-            break;
-        }
-        match unsafe { minix_std::fs::read(fd, &mut buf[total..]) } {
-            Ok(n) if n > 0 => total += n as usize,
-            Ok(_) => break,
-            Err(_) => {
-                let _ = minix_std::fs::close(fd);
-                return 1;
-            }
-        }
-    }
-    let _ = minix_std::fs::close(fd);
-    let n = minix_rt::count_processors_in_cpuinfo(&buf[..total]);
-    if n == 0 { 1 } else { n as c_long }
+    minix_rt::started_cpu_count() as c_long
 }
 
 /// Query system configuration values.

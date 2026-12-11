@@ -1219,6 +1219,54 @@ pub fn count_processors_in_cpuinfo(text: &[u8]) -> u32 {
     count
 }
 
+/// Count the processors named in a `/proc/cpuinfo` body, never below one.
+///
+/// A body with no `processor` line is a read failure, not a count of zero, and
+/// every boot has at least one CPU, so the result never drops below one.
+pub fn cpu_count_from_cpuinfo(text: &[u8]) -> u32 {
+    count_processors_in_cpuinfo(text).max(1)
+}
+
+/// `O_RDONLY` from the C headers; `open` passes the flag straight through.
+#[cfg(target_os = "minix")]
+const O_RDONLY: i32 = 0;
+
+/// Ask how many processors the kernel started, from `/proc/cpuinfo`.
+///
+/// A user process cannot make the `GET_MACHINE` call (the kernel's call policy
+/// denies it to ordinary processes), so this reads the procfs file the fs
+/// server builds from that kernel reply. `sys_getmachine_processor_count` is the
+/// direct call, for kernel and server code only. A read failure falls back to
+/// one, the count no SMP boot can do without.
+#[cfg(target_os = "minix")]
+pub fn started_cpu_count() -> u32 {
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    let fd = open(b"/proc/cpuinfo", O_RDONLY);
+    if fd < 0 {
+        return 1;
+    }
+    let fd = fd as i32;
+    loop {
+        if total >= buf.len() {
+            break;
+        }
+        let n = read(fd, &mut buf[total..]);
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    close(fd);
+    cpu_count_from_cpuinfo(&buf[..total])
+}
+
+/// A host build has no kernel or procfs.
+#[cfg(not(target_os = "minix"))]
+pub fn started_cpu_count() -> u32 {
+    1
+}
+
 /// Ask the kernel how many processors it started.
 ///
 /// `GET_MACHINE` copies the caller's `Machine` struct into the buffer named by
@@ -2317,6 +2365,19 @@ mod tests {
         let text = b"notprocessor: 1\nprocessors: 2\nprocessor: 0\n";
         assert_eq!(count_processors_in_cpuinfo(text), 1);
         assert_eq!(count_processors_in_cpuinfo(b""), 0);
+    }
+
+    #[test]
+    fn cpu_count_from_cpuinfo_never_drops_below_one() {
+        let text = b"processor\t: 0\n\nprocessor\t: 1\n";
+        assert_eq!(cpu_count_from_cpuinfo(text), 2);
+        // An empty body is a read failure, not a machine with no CPUs.
+        assert_eq!(cpu_count_from_cpuinfo(b""), 1);
+    }
+
+    #[test]
+    fn cpu_count_from_cpuinfo_ignores_the_word_in_prose() {
+        assert_eq!(cpu_count_from_cpuinfo(b"notprocessor: 1\nprocessors: 2\n"), 1);
     }
 
     #[test]

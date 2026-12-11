@@ -90,6 +90,7 @@ after each wave.
 | SMP-028a | M5 | Real `smp_schedule` send path and per-arch `arch_send_smp_schedule_ipi` | `crates/kernel/src/smp.rs`, arch HALs, boot SMP sections | SMP-026b | done |
 | SMP-028b | M5 | Placement policy and cross-CPU wakeups (all three arches, pull-steal) | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | done |
 | SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/smp-exec.tsv`, `crates/userland/src/bin/smptest.rs`, `crates/boot-image/src/manifest.rs` | SMP-028 | done |
+| SMP-033 | M5 | std's `available_parallelism` reports the started CPU count: `minix_rt::started_cpu_count` reads `/proc/cpuinfo`, `sysconf` reuses it, and `smp-cpus` gates plain `nproc` | `rust/library/std/src/sys/thread/minix.rs`, `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `tools/smoke/smp-cpus.tsv` | SMP-020c | done: plain `nproc` answered 1 under `-smp 2` while `nproc --all` answered 2 because the PAL hardcoded one; the PAL now reads `/proc/cpuinfo` through `minix_rt::started_cpu_count` (fallback one) and `sysconf` reuses the helper. The new `smp-cpus` step failed with 1 against the old PAL and passes with 2 on x86, riscv64 and aarch64; `gate-arches` green (75 gates) 2026-12-11. `just check-linux` unavailable locally (stale podman WSL machine), left to CI. |
 
 ## Deferred, not required for SMP correctness
 
@@ -848,6 +849,25 @@ interrupts disabled on entry.
   `test_shootdown_mask_selects_matching_root`,
   `test_shootdown_mask_skips_idle_and_mismatch`, and
   `test_shootdown_mask_caps_at_32_cpus`, so the fix reuses a tested decision.
+
+- 2026-12-11: SMP-033 closes the last stale CPU-count surface: plain `nproc`
+  answered 1 under `-smp 2` while `nproc --all` answered 2, because std's
+  `available_parallelism` hardcoded one and only the `sysconf` path read
+  `/proc/cpuinfo`. `crates/minix-rt` now has `started_cpu_count`, the one
+  reader of `/proc/cpuinfo` (open, read into a 4096-byte buffer, close, count
+  the `processor` lines), returning at least one on any failure; `sysconf`'s
+  `processors_online` reuses it, and `library/std/src/sys/thread/minix.rs`
+  answers `available_parallelism` from it. `/proc/cpuinfo` is VFS's rendering
+  of the kernel's `GET_MACHINE` count, which an ordinary process cannot call
+  directly.
+
+  `tools/smoke/smp-cpus.tsv` gained a plain `coreutils nproc` step next to
+  `nproc --all`; against the previous PAL it failed with 1, and after
+  `just bootstrap all` it answers 2 on x86, riscv64 and aarch64. Evidence:
+  workspace tests (3699 passed, 0 failed), clippy, `just check`, and
+  `cargo xtask gate-arches` (75 gates) all pass. `just check-linux` could not
+  run on this host: the podman WSL machine's distro is missing, so the Linux
+  host leg is left to CI.
 
 ## SMP-014 design note
 
