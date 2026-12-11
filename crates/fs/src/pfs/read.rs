@@ -95,9 +95,9 @@ pub fn fs_readwrite() -> i32 {
             r = minix_rt::kernel_call(SAFECOPYTO_CALL, &mut kmsg);
             if r == 0 {
                 cum_io = nrbytes;
-                shift_buffer(bp, f_size as usize, nrbytes);
+                let new_size = shift_after_read(bp, f_size as usize, nrbytes);
                 let inode_mut = &mut *glo::get_inode_ptr(rip_idx as usize);
-                inode_mut.i_size = (f_size as usize).saturating_sub(nrbytes) as i64;
+                inode_mut.i_size = new_size as i64;
                 inode_mut.i_update = (inode_mut.i_update as u32 | ATIME) as u8;
             }
         }
@@ -131,6 +131,24 @@ fn shift_buffer(bp: *mut Buf, keep: usize, discard: usize) {
             );
         }
     }
+}
+
+/// Consume `nrbytes` from the front of a pipe buffer holding `f_size` bytes and
+/// return the new size.
+///
+/// C is `memmove(bp->b_data, bp->b_data + nrbytes, rip->i_size - nrbytes)`, so
+/// only the suffix `f_size - nrbytes` survives. Passing the old `f_size` as the
+/// length instead copies `f_size` bytes from `nrbytes`, which runs past the
+/// remaining bytes and, on a full buffer, past `b_data` itself.
+///
+/// # Safety
+///
+/// `bp` must point to a valid `Buf` holding `f_size` bytes, with
+/// `nrbytes <= f_size <= PIPE_BUF`.
+fn shift_after_read(bp: *mut Buf, f_size: usize, nrbytes: usize) -> usize {
+    let keep = f_size.saturating_sub(nrbytes);
+    shift_buffer(bp, keep, nrbytes);
+    keep
 }
 
 #[cfg(test)]
@@ -192,5 +210,39 @@ mod tests {
             assert_eq!(&(&(*buf).b_data)[..3], b"CDE");
         }
         put_block(1, 7);
+    }
+
+    #[test]
+    fn test_shift_after_read_keeps_only_the_suffix() {
+        init();
+        let bp = get_block(1, 8).unwrap();
+        let buf = unsafe { glo::get_buf_ptr(bp as usize) };
+        // A full buffer with a partial drain is the case the old `keep = f_size`
+        // argument could not handle: `keep + discard` was past PIPE_BUF and the
+        // source of the copy ran off the end of `b_data`.
+        let f_size = PIPE_BUF;
+        let nrbytes = PIPE_BUF / 2;
+        unsafe {
+            for i in 0..f_size {
+                (&mut (*buf).b_data)[i] = (i % 251) as u8;
+            }
+            let keep = shift_after_read(buf, f_size, nrbytes);
+            assert_eq!(keep, f_size - nrbytes);
+            assert_eq!(keep + nrbytes, f_size);
+            assert!(keep + nrbytes <= PIPE_BUF);
+            // The consumed prefix is gone; the suffix now starts at b_data[0].
+            for i in 0..keep {
+                assert_eq!(
+                    (&(*buf).b_data)[i],
+                    ((i + nrbytes) % 251) as u8,
+                    "suffix byte {i}"
+                );
+            }
+            // Only `keep` bytes were written; the old length overwrote the tail.
+            for i in keep..f_size {
+                assert_eq!((&(*buf).b_data)[i], (i % 251) as u8, "tail byte {i}");
+            }
+        }
+        put_block(1, 8);
     }
 }
