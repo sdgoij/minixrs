@@ -112,6 +112,24 @@ pub fn cpu_idle() {
     }
 }
 
+/// Stop this core's local timer before an idle wait.
+///
+/// # Safety
+///
+/// Called on the calling core with interrupts masked.
+pub unsafe fn stop_local_timer() {
+    unsafe { crate::timer::stop_timer() };
+}
+
+/// Rearm this core's local timer after an idle wait.
+///
+/// # Safety
+///
+/// Called on the calling core with interrupts masked.
+pub unsafe fn rearm_local_timer() {
+    unsafe { crate::timer::rearm_timer() };
+}
+
 /// Disable interrupts (DAIF) and return whether they were enabled.
 ///
 /// Pairs with `irq_restore`. aarch64 kernel processing runs with IRQ

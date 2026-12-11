@@ -93,6 +93,50 @@ pub unsafe fn handle_timer_interrupt() {
     }
 }
 
+/// Stop this hart's tick until [`rearm_timer`].
+///
+/// Clearing `sie.STIE` stops the interrupt and `u64::MAX` keeps `stimecmp`
+/// from lapsing while the hart is idle.
+///
+/// # Safety
+///
+/// Called on the calling hart with interrupts disabled.
+pub unsafe fn stop_timer() {
+    unsafe {
+        core::arch::asm!(
+            "csrc sie, {v}",
+            v = in(reg) crate::psl::sie::STIE,
+            options(nomem, nostack)
+        );
+        core::arch::asm!(
+            "csrw 0x14D, {max}",
+            max = in(reg) u64::MAX,
+            options(nomem, nostack)
+        );
+    }
+}
+
+/// Rearm the periodic tick after [`stop_timer`].
+///
+/// # Safety
+///
+/// Called on the calling hart with interrupts disabled.
+pub unsafe fn rearm_timer() {
+    let interval = NEXT_INTERVAL.load(Ordering::Relaxed);
+    if interval == 0 {
+        return;
+    }
+    let next = read_time() + interval;
+    unsafe {
+        core::arch::asm!("csrw 0x14D, {next}", next = in(reg) next, options(nomem, nostack));
+        core::arch::asm!(
+            "csrs sie, {v}",
+            v = in(reg) crate::psl::sie::STIE,
+            options(nomem, nostack)
+        );
+    }
+}
+
 /// Stored timer interval for periodic scheduling.
 static NEXT_INTERVAL: AtomicU64 = AtomicU64::new(0);
 

@@ -1255,9 +1255,9 @@ fn table() -> Vec<Gate> {
             EMBEDDED_256,
             Action::Suite {
                 kind: SuiteKind::Boot,
-                markers: &["SMP: AP timer 1/1", "ALL TESTS PASSED"],
+                markers: &["SMP: AP timer 1/1", "SMP: AP idle timer 1/1", "ALL TESTS PASSED"],
             },
-            "smp-timer: an AP took a local timer tick ({arch})",
+            "smp-timer: an AP took a local timer tick and stopped it while idle ({arch})",
         ),
         g_cpus(
             2,

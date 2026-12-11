@@ -101,7 +101,8 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     // see it has nothing to do. Interrupts are on while halted so a schedule IPI
     // (vector 0xF1) wakes this CPU; device IRQs stay routed to the BSP, but this
     // CPU's LAPIC timer fires so a CPU-bound process running here is preempted
-    // at the same rate as on the BSP.
+    // at the same rate as on the BSP. The timer is stopped on entry to the idle
+    // wait and rearmed on wake.
     //
     // The BKL is held while picking and released around the halt. `restore`
     // releases the whole depth itself and never returns, so the loop does not run
@@ -122,7 +123,11 @@ extern "C" fn ap_main(cpu: u64) -> ! {
                 None => {
                     arch_x86_64::hal::sched_set_cpu_idle(me, true);
                     arch_x86_64::hal::bkl_release_all();
+                    let stopped = kernel::smp::idle_timer_stop();
                     core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+                    if stopped {
+                        kernel::smp::idle_timer_rearm();
+                    }
                     arch_x86_64::hal::bkl_enter();
                     arch_x86_64::hal::sched_set_cpu_idle(me, false);
                 }

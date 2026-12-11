@@ -9,7 +9,7 @@
 //! scheduling are implemented on x86_64, aarch64 and riscv64. The wasm and sim
 //! ports are single-CPU.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::hal::hlt;
 use crate::hal::{bkl_lock, bkl_unlock};
@@ -100,6 +100,18 @@ static TLB_ACK: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CON
 /// self-check polls an AP's slot to show its timer is armed, not that the BSP
 /// alone ticks.
 static TIMER_TICKS: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
+
+/// Whether the boot self-check has proved every AP's local timer ticks, which
+/// is the precondition for letting an idle AP stop that timer.
+///
+/// Set once, after the boot self-check sees `SMP: AP timer N/N`. Until then an
+/// idle AP keeps ticking, so the self-check always has a tick to observe.
+static AP_TIMER_IDLE_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Per-CPU count of times a CPU stopped its local timer to idle. The boot
+/// self-check waits for one per AP, so a build that never stops the timer
+/// fails the check instead of silently keeping the tick rate.
+static IDLE_TIMER_STOPS: [AtomicU32; CONFIG_MAX_CPUS] = [const { AtomicU32::new(0) }; CONFIG_MAX_CPUS];
 
 // Per-CPU pending-IPI word.
 //
@@ -353,6 +365,68 @@ pub fn smp_timer_ticks(cpu: u32) -> u32 {
         .get(cpu as usize)
         .map(|slot| slot.load(Ordering::Relaxed))
         .unwrap_or(0)
+}
+
+/// Let an idle application CPU stop its local timer.
+pub fn allow_ap_timer_idle_stop() {
+    AP_TIMER_IDLE_STOP.store(true, Ordering::Release);
+}
+
+fn ap_timer_idle_stop_allowed() -> bool {
+    AP_TIMER_IDLE_STOP.load(Ordering::Acquire)
+}
+
+/// Whether the CPU at `cpu` may stop its local timer to idle.
+///
+/// The BSP's timer is the system clock, so it never stops; an AP stops only
+/// after the boot self-check has seen its tick. Pure so the decision is a host
+/// test rather than a QEMU-only observation.
+pub fn idle_stops_ap_timer(cpu: u32, bsp: u32, allowed: bool) -> bool {
+    allowed && cpu != bsp
+}
+
+/// Record that `cpu` stopped its local timer at an idle point.
+fn note_idle_timer_stop(cpu: u32) {
+    if let Some(slot) = IDLE_TIMER_STOPS.get(cpu as usize) {
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many times `cpu` stopped its local timer to idle.
+pub fn idle_timer_stops(cpu: u32) -> u32 {
+    IDLE_TIMER_STOPS
+        .get(cpu as usize)
+        .map(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
+
+/// Stop this CPU's local timer before an idle wait, when it is allowed to.
+///
+/// Returns whether it stopped, so the caller rearms exactly what it stopped.
+///
+/// # Safety
+///
+/// Called on the calling CPU at an idle point with interrupts disabled, the
+/// same contract as `sched_set_cpu_idle`.
+pub unsafe fn idle_timer_stop() -> bool {
+    let cpu = unsafe { cpu_id() };
+    if idle_stops_ap_timer(cpu, bsp_cpu_id(), ap_timer_idle_stop_allowed()) {
+        unsafe { crate::hal::stop_local_timer() };
+        note_idle_timer_stop(cpu);
+        true
+    } else {
+        false
+    }
+}
+
+/// Rearm this CPU's local timer after an idle wait started by
+/// [`idle_timer_stop`].
+///
+/// # Safety
+///
+/// Called on the calling CPU with interrupts disabled.
+pub unsafe fn idle_timer_rearm() {
+    unsafe { crate::hal::rearm_local_timer() };
 }
 
 /// Post IPI work `task` for logical CPU `cpu`.
@@ -886,6 +960,30 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_stops_ap_timer_only_after_the_self_check() {
+        // The BSP is the clock and never stops; an AP may stop only once the
+        // boot self-check has seen its tick.
+        assert!(!idle_stops_ap_timer(0, 0, true));
+        assert!(idle_stops_ap_timer(1, 0, true));
+        assert!(idle_stops_ap_timer(3, 0, true));
+        assert!(!idle_stops_ap_timer(1, 0, false));
+        assert!(!idle_stops_ap_timer(3, 3, true));
+    }
+
+    #[test]
+    fn test_idle_timer_stop_counter_is_per_cpu() {
+        reset_smp_globals();
+        let before = idle_timer_stops(1);
+        note_idle_timer_stop(1);
+        assert_eq!(idle_timer_stops(1), before.wrapping_add(1));
+        assert_eq!(idle_timer_stops(2), 0);
+        // Out of range is a no-op, never a panic.
+        note_idle_timer_stop(CONFIG_MAX_CPUS as u32);
+        assert_eq!(idle_timer_stops(CONFIG_MAX_CPUS as u32), 0);
+        reset_smp_globals();
+    }
+
+    #[test]
     fn test_smp_ipi_post_take_roundtrip() {
         reset_smp_globals();
         // Posting sets the bits and taking returns and clears them in one step.
@@ -925,6 +1023,10 @@ mod tests {
             slot.store(0, Ordering::Relaxed);
         }
         for slot in TIMER_TICKS.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+        AP_TIMER_IDLE_STOP.store(false, Ordering::Relaxed);
+        for slot in IDLE_TIMER_STOPS.iter() {
             slot.store(0, Ordering::Relaxed);
         }
         for slot in IPI_PENDING.iter() {

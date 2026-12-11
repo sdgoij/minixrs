@@ -72,6 +72,24 @@ pub fn cpu_idle() {
     }
 }
 
+/// Stop this hart's local timer before an idle wait.
+///
+/// # Safety
+///
+/// Called on the calling hart with interrupts disabled.
+pub unsafe fn stop_local_timer() {
+    unsafe { crate::clint::stop_timer() };
+}
+
+/// Rearm this hart's local timer after an idle wait.
+///
+/// # Safety
+///
+/// Called on the calling hart with interrupts disabled.
+pub unsafe fn rearm_local_timer() {
+    unsafe { crate::clint::rearm_timer() };
+}
+
 /// Disable S-mode interrupts (SIE) and return whether they were enabled.
 ///
 /// Pairs with `irq_restore`. U-mode traps re-enable SIE during trap

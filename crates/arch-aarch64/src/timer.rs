@@ -50,3 +50,29 @@ pub unsafe fn timer_irq_ack() {
         core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64);
     }
 }
+
+/// Stop this core's tick by disabling `CNTP_CTL_EL0`.
+///
+/// # Safety
+///
+/// Called on the calling core with interrupts masked.
+pub unsafe fn stop_timer() {
+    unsafe {
+        core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 0u64);
+    }
+}
+
+/// Rearm the periodic tick after an idle wait.
+///
+/// # Safety
+///
+/// Called on the calling core with interrupts masked.
+pub unsafe fn rearm_timer() {
+    unsafe {
+        core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 0u64);
+        let current: u64;
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) current);
+        core::arch::asm!("msr cntp_cval_el0, {}", in(reg) current + CYCLES_PER_TICK);
+        core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64);
+    }
+}

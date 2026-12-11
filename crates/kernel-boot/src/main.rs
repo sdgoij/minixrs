@@ -836,6 +836,49 @@ pub extern "C" fn kmain_body(magic: u32, info_ptr: u32) -> ! {
                 serial_write("/");
                 serial_write_u64_dec(timer_sent as u64);
                 serial_write("\n");
+                // Every AP has now taken a tick, so idle APs may stop their
+                // local timers. Verify each one does: the flag takes effect the
+                // next time the AP re-enters its idle loop, which its last armed
+                // tick still wakes. Bounded like the tick wait above.
+                if ticked == timer_sent {
+                    kernel::smp::allow_ap_timer_idle_stop();
+                    const IDLE_STOP_SPIN_LIMIT: u32 = 10_000_000;
+                    let mut spins = 0u32;
+                    loop {
+                        let mut stopped = 0u32;
+                        for cpu in 1..ncpus {
+                            if timer_mask & (1u32 << cpu) == 0 {
+                                continue;
+                            }
+                            if kernel::smp::idle_timer_stops(cpu) != 0 {
+                                stopped += 1;
+                            }
+                        }
+                        if stopped == timer_sent || spins >= IDLE_STOP_SPIN_LIMIT {
+                            break;
+                        }
+                        spins += 1;
+                        core::hint::spin_loop();
+                    }
+                    let mut stopped = 0u32;
+                    for cpu in 1..ncpus {
+                        if timer_mask & (1u32 << cpu) == 0 {
+                            continue;
+                        }
+                        if kernel::smp::idle_timer_stops(cpu) != 0 {
+                            stopped += 1;
+                        } else {
+                            serial_write("SMP: cpu ");
+                            serial_write_u64_dec(cpu as u64);
+                            serial_write(" did not stop its idle timer\n");
+                        }
+                    }
+                    serial_write("SMP: AP idle timer ");
+                    serial_write_u64_dec(stopped as u64);
+                    serial_write("/");
+                    serial_write_u64_dec(timer_sent as u64);
+                    serial_write("\n");
+                }
             }
         }
 
@@ -1171,9 +1214,13 @@ pub unsafe extern "C" fn pick_or_idle_raw() -> *mut kernel::proc::Proc {
         // SAFETY: a documented idle point; drop the lock so another CPU can
         // enter, sleep until an interrupt, then reacquire before retrying.
         unsafe { arch_x86_64::hal::bkl_release_all() };
+        let stopped = unsafe { kernel::smp::idle_timer_stop() };
         // SAFETY: the CPU is idle with the BKL released; enable interrupts,
         // halt until one arrives, then disable them again on wake.
         unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+        if stopped {
+            unsafe { kernel::smp::idle_timer_rearm() };
+        }
         unsafe { arch_x86_64::hal::bkl_enter() };
         unsafe { kernel::hal::sched_set_cpu_idle(me, false) };
     }
@@ -1333,7 +1380,11 @@ unsafe fn syscall_handler_body(saved: *const u64) {
                 let me = kernel::smp::cpu_id();
                 kernel::hal::sched_set_cpu_idle(me, true);
                 unsafe { arch_x86_64::hal::bkl_release_all() };
+                let stopped = kernel::smp::idle_timer_stop();
                 core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+                if stopped {
+                    kernel::smp::idle_timer_rearm();
+                }
                 unsafe { arch_x86_64::hal::bkl_enter() };
                 kernel::hal::sched_set_cpu_idle(me, false);
                 // Retry after interrupt

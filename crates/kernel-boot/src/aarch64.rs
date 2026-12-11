@@ -285,12 +285,17 @@ unsafe extern "C" fn ap_main(ctx: *const ApContext) -> ! {
                     }
                     kernel::hal::sched_set_cpu_idle(me, true);
                     kernel::hal::bkl_release_all();
-                    // Unmask IRQ (leave FIQ/SError masked) only while waiting;
-                    // the schedule SGI (SGI 0) and this AP's local timer both
-                    // wake `wfe`, so a tick also unblocks an idle AP.
+                    // Unmask IRQ (leave FIQ/SError masked) only while waiting.
+                    // In steady state the schedule SGI (SGI 0) wakes `wfe`.
+                    // This AP's local timer also wakes it until the idle-stop
+                    // flag is set; after that the timer stops before the wait.
+                    let stopped = kernel::smp::idle_timer_stop();
                     core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
                     core::arch::asm!("wfe", options(nomem, nostack));
                     core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+                    if stopped {
+                        kernel::smp::idle_timer_rearm();
+                    }
                     kernel::hal::bkl_enter();
                     kernel::hal::sched_set_cpu_idle(me, false);
                 }
@@ -757,11 +762,15 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                     unsafe {
                         kernel::hal::sched_set_cpu_idle(me, true);
                         kernel::hal::bkl_release_all();
-                        // Unmask IRQ so wfi sleeps until the timer fires, then
+                        // Unmask IRQ so wfi sleeps until an interrupt, then
                         // re-mask before resuming kernel work.
+                        let stopped = kernel::smp::idle_timer_stop();
                         core::arch::asm!("msr daifclr, #2", options(nomem, nostack));
                         arch_aarch64::hal::hlt();
                         core::arch::asm!("msr daifset, #2", options(nomem, nostack));
+                        if stopped {
+                            kernel::smp::idle_timer_rearm();
+                        }
                         kernel::hal::bkl_enter();
                         kernel::hal::sched_set_cpu_idle(me, false);
                     }
@@ -1259,6 +1268,49 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
                 serial_write("/");
                 serial_write_u64_dec(timer_sent as u64);
                 serial_write("\n");
+                // Every AP has now taken a tick, so idle APs may stop their
+                // local timers. Verify each one does: the flag takes effect the
+                // next time the AP re-enters its idle loop, which its last armed
+                // tick still wakes. Bounded like the tick wait above.
+                if ticked == timer_sent {
+                    kernel::smp::allow_ap_timer_idle_stop();
+                    const IDLE_STOP_SPIN_LIMIT: u32 = 10_000_000;
+                    let mut spins = 0u32;
+                    loop {
+                        let mut stopped = 0u32;
+                        for cpu in 1..ncpus {
+                            if timer_mask & (1u32 << cpu) == 0 {
+                                continue;
+                            }
+                            if kernel::smp::idle_timer_stops(cpu) != 0 {
+                                stopped += 1;
+                            }
+                        }
+                        if stopped == timer_sent || spins >= IDLE_STOP_SPIN_LIMIT {
+                            break;
+                        }
+                        spins += 1;
+                        core::hint::spin_loop();
+                    }
+                    let mut stopped = 0u32;
+                    for cpu in 1..ncpus {
+                        if timer_mask & (1u32 << cpu) == 0 {
+                            continue;
+                        }
+                        if kernel::smp::idle_timer_stops(cpu) != 0 {
+                            stopped += 1;
+                        } else {
+                            serial_write("SMP: cpu ");
+                            serial_write_u64_dec(cpu as u64);
+                            serial_write(" did not stop its idle timer\n");
+                        }
+                    }
+                    serial_write("SMP: AP idle timer ");
+                    serial_write_u64_dec(stopped as u64);
+                    serial_write("/");
+                    serial_write_u64_dec(timer_sent as u64);
+                    serial_write("\n");
+                }
             }
         }
 

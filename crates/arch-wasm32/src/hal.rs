@@ -376,6 +376,20 @@ pub fn profile_tick() {
 /// host is what resumes an instance.
 pub fn cpu_idle() {}
 
+/// The wasm instance has no local timer; the host advances time.
+///
+/// # Safety
+///
+/// The idle contract belongs to the caller; this is a no-op.
+pub unsafe fn stop_local_timer() {}
+
+/// See [`stop_local_timer`].
+///
+/// # Safety
+///
+/// The idle contract belongs to the caller; this is a no-op.
+pub unsafe fn rearm_local_timer() {}
+
 pub fn pause() {}
 
 pub fn hlt() {}

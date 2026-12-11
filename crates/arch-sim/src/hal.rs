@@ -252,6 +252,20 @@ pub fn cpu_idle() {
     crate::advance_cycles(1);
 }
 
+/// The sim has no local timer; the kernel tests drive time directly.
+///
+/// # Safety
+///
+/// The idle contract belongs to the caller; this is a no-op.
+pub unsafe fn stop_local_timer() {}
+
+/// See [`stop_local_timer`].
+///
+/// # Safety
+///
+/// The idle contract belongs to the caller; this is a no-op.
+pub unsafe fn rearm_local_timer() {}
+
 pub fn pause() {
     crate::advance_cycles(1);
 }

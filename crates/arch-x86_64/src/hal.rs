@@ -149,6 +149,33 @@ pub fn cpu_idle() {
     }
 }
 
+/// Stop this CPU's local LAPIC timer before an idle wait.
+///
+/// The BSP's clock is the PIT, which never stops, so only
+/// `kernel::smp::idle_timer_stop` calls this and only for an AP.
+///
+/// # Safety
+///
+/// Called on the calling CPU with interrupts disabled.
+pub unsafe fn stop_local_timer() {
+    unsafe { crate::apic::stop_lapic_timer() };
+}
+
+/// Rearm the local LAPIC timer after an idle wait.
+///
+/// A zero calibrated count means the BSP's calibration failed and the AP never
+/// started its timer, so there is nothing to rearm.
+///
+/// # Safety
+///
+/// Called on the calling CPU with interrupts disabled.
+pub unsafe fn rearm_local_timer() {
+    let count = crate::apic::lapic_periodic_count();
+    if count != 0 {
+        unsafe { crate::apic::start_lapic_timer(crate::interrupt::VECTOR_TIMER, count, true) };
+    }
+}
+
 /// Try to read a byte from COM1 without blocking.
 fn serial_try_read_byte() -> Option<u8> {
     if !serial_byte_available() {

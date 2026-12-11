@@ -91,16 +91,14 @@ after each wave.
 | SMP-028b | M5 | Placement policy and cross-CPU wakeups (all three arches, pull-steal) | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | done |
 | SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/smp-exec.tsv`, `crates/userland/src/bin/smptest.rs`, `crates/boot-image/src/manifest.rs` | SMP-028 | done |
 | SMP-033 | M5 | std's `available_parallelism` reports the started CPU count: `minix_rt::started_cpu_count` reads `/proc/cpuinfo`, `sysconf` reuses it, and `smp-cpus` gates plain `nproc` | `rust/library/std/src/sys/thread/minix.rs`, `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `tools/smoke/smp-cpus.tsv` | SMP-020c | done: plain `nproc` answered 1 under `-smp 2` while `nproc --all` answered 2 because the PAL hardcoded one; the PAL now reads `/proc/cpuinfo` through `minix_rt::started_cpu_count` (fallback one) and `sysconf` reuses the helper. The new `smp-cpus` step failed with 1 against the old PAL and passes with 2 on x86, riscv64 and aarch64; `gate-arches` green (75 gates) 2026-12-11. `just check-linux` unavailable locally (stale podman WSL machine), left to CI. |
+| SMP-034 | M5 | Idle AP timers stop: an AP stops its local timer at idle and rearms on wake, only after the boot self-check has seen its tick; the BSP keeps the system clock | `crates/kernel/src/smp.rs`, `crates/arch-x86_64/src/hal.rs`, `crates/arch-riscv64/src/{clint,hal}.rs`, `crates/arch-aarch64/src/{timer,hal}.rs`, `crates/arch-sim/src/hal.rs`, `crates/arch-wasm32/src/hal.rs`, `crates/kernel-boot/src/{main,ap_trampoline,riscv64,aarch64}.rs`, `crates/xtask/src/gate.rs` | SMP-030..032 | done: an idle AP stops its local timer (LAPIC on x86_64, `stimecmp`/`sie.STIE` on riscv64, `CNTP_CTL_EL0` on aarch64) and rearms on wake; the BSP never stops because its tick is the system clock. `kernel::smp::allow_ap_timer_idle_stop` is called only after `SMP: AP timer N/N`, so the timer self-check still observes a tick, and the new `SMP: AP idle timer N/N` line proves every AP stopped once; the `smp-timer` gate asserts it. Host tests cover the pure BSP/AP/allowed decision and the per-CPU stop counter; `cargo xtask gate-arches` is green (75 gates) 2026-12-11. |
 
 ## Deferred, not required for SMP correctness
 
-The item below does not block acceptance; it is deliberate. It is listed here so
-the tracker does not read as if nothing is left.
+Work deliberately left out of the SMP correctness scope is listed here.
 
-- **Idle AP timers stay armed.** Each AP's local timer keeps ticking while the CPU
-  idles, because the boot self-check needs a tick to observe, so an idle AP wakes
-  at the tick rate. Stopping and re-arming the timer around idle is an efficiency
-  change, not a correctness one, deferred on x86_64, aarch64 and riscv64.
+None remaining: SMP-034 landed the idle AP timer stop on x86_64, aarch64 and
+riscv64.
 
 ## Wave 1 acceptance
 
@@ -868,6 +866,28 @@ interrupts disabled on entry.
   `cargo xtask gate-arches` (75 gates) all pass. `just check-linux` could not
   run on this host: the podman WSL machine's distro is missing, so the Linux
   host leg is left to CI.
+
+- 2026-12-11: SMP-034 closes the last deferred SMP item, the idle AP tick. Each
+  AP now stops its local timer when it goes idle and rearms it on wake, so an
+  idle CPU no longer wakes at the 100 Hz rate. The stop is allowed only after
+  the boot self-check has seen that AP's first tick: `smp::allow_ap_timer_idle_stop`
+  is set after `SMP: AP timer N/N`, and the self-check then waits (bounded) for
+  each AP to record a stop, printing `SMP: AP idle timer N/N`. The BSP never
+  stops its timer because its tick is the system clock (`clock::timer_int_handler`
+  advances global time only on the BSP). Wakeups do not depend on the tick:
+  `sched::wake_idle_cpus` sends a schedule IPI to a CPU whose idle flag is set,
+  and the flag is published under the BKL before the wait, so an enqueue cannot
+  be missed. The decision is a host-tested pure function (`idle_stops_ap_timer`)
+  plus a per-CPU stop counter (`idle_timer_stops`); `smp-timer` now asserts
+  `SMP: AP idle timer 1/1`, so a build that never stops the timer fails the
+  gate. The idle-stop self-check adds at most one tick to a two-CPU boot.
+
+  Evidence: workspace tests, clippy and `just check` pass; `smp-timer` and
+  `smp-place` pass on x86, riscv64 and aarch64; `cargo xtask gate-arches`
+  (75 gates) passes. Non-vacuity: disabling `idle_stops_ap_timer` makes the
+  self-check print `SMP: AP idle timer 0/1` and fails `smp-timer`; restoring
+  it prints `1/1` and passes. `just check-linux` could not run on this host
+  (stale podman WSL machine), so the Linux host leg is left to CI.
 
 ## SMP-014 design note
 
