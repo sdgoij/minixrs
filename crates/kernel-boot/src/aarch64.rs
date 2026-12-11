@@ -632,6 +632,23 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
             return;
         }
 
+        // Deferred quantum-expiry notify for a kernel-mode tick that landed while
+        // the syscall was in flight. The timer callback returns without
+        // notifying in kernel mode (SPSR != EL0t) because the syscall's IPC may
+        // be mid-flight; the trap-exit boundary here is where C's
+        // `switch_to_user` does it, and the process has no IPC in flight now.
+        let rts0 = unsafe {
+            (*caller)
+                .p_rts_flags
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
+        if rts0 == 0
+            && !kernel::table::is_kernel_nr(unsafe { (*caller).p_nr })
+            && unsafe { (*caller).p_cpu_time_left } == 0
+        {
+            unsafe { kernel::sched::proc_no_time(caller) };
+        }
+
         let rts = unsafe {
             (*caller)
                 .p_rts_flags
@@ -834,22 +851,22 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
 
     // Register timer callback for preemptive scheduling.
     unsafe fn aarch64_timer_callback(frame: &mut [u8; 288]) {
-        // Full per-tick accounting (monotonic/realtime, virtual timers,
-        // load average, quantum accounting via context_stop → proc_no_time
-        // → notify_scheduler) in BOTH kernel and user mode, matching x86's
-        // timer_int_handler. The SPSR check below then limits the
-        // save/pick/switch to user-mode interrupts.
+        // Full per-tick accounting (monotonic/realtime, virtual timers, load
+        // average, quantum accounting) in BOTH kernel and user mode, matching
+        // x86's timer_int_handler. On aarch64 `context_stop` only zeroes
+        // `p_cpu_time_left`; the notify itself is issued at a safe boundary (see
+        // below for a user-mode tick and `aarch64_post_syscall` for a kernel-mode
+        // one), because a kernel-mode tick can land mid-syscall and would race
+        // the interrupted syscall's own IPC for the process's SENDING slot.
         unsafe { kernel::clock::timer_int_handler() };
 
         // Timer already acknowledged by IRQ handler via timer_irq_ack().
 
-        // Skip if this interrupt fired in kernel mode (not user mode).
-        // SPSR_EL1 M[3:0] = 0 means EL0t (user mode). Kernel-mode
-        // interrupts (EL1) are skipped: kernel processing runs with
-        // interrupts masked, so they can only fire at a resumable WFI point
-        // (the all-blocked idle loop), and the kernel-mode switch-back
-        // faults — the console read no longer busy-waits in kernel mode, so
-        // no process ever spins there.
+        // Only a user-mode tick may switch here (SPSR_EL1 M[3:0] = 0 means EL0t).
+        // A kernel-mode tick (EL1) can occur mid-syscall, where a context switch
+        // would abandon a half-finished kernel frame; it leaves the frame alone
+        // and the syscall reaches `aarch64_post_syscall`, which issues the
+        // deferred quantum notify and picks the next process.
         let spsr = u64::from_ne_bytes(frame[264..272].try_into().unwrap());
         if (spsr & 0xF) != 0 {
             return;
@@ -858,6 +875,23 @@ pub unsafe extern "C" fn kmain(arg_dtb: u64) -> ! {
         let caller = arch_aarch64::hal::current_proc() as *mut kernel::proc::Proc;
         if caller.is_null() {
             return;
+        }
+        // Deferred quantum-expiry notify for a user-mode tick. This tick is safe
+        // here: the interrupted process is in user mode, so it has no IPC in
+        // flight. Kernel-mode ticks are handled at the syscall boundary in
+        // `aarch64_post_syscall`; both exist because `kernel::clock::context_stop`
+        // only zeroes `p_cpu_time_left` on aarch64 (a kernel-mode tick can land
+        // mid-syscall, where notifying would race the syscall's own IPC).
+        let rts0 = unsafe {
+            (*caller)
+                .p_rts_flags
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
+        if rts0 == 0
+            && !kernel::table::is_kernel_nr(unsafe { (*caller).p_nr })
+            && unsafe { (*caller).p_cpu_time_left } == 0
+        {
+            unsafe { kernel::sched::proc_no_time(caller) };
         }
         unsafe {
             core::ptr::copy_nonoverlapping(

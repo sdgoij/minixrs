@@ -623,10 +623,43 @@ pub unsafe extern "C" fn pick_or_steal_raw() -> *mut Proc {
 
 // notify_scheduler
 
+/// Undo a quantum-expiry notify that could not be delivered.
+///
+/// `notify_scheduler` sets `NO_QUANTUM` (which makes `p` non-runnable) and, when
+/// `was_dequeued`, removes `p` from its run queue before it builds the message.
+/// If the send then fails, `p` would be left non-runnable with no message in
+/// flight and nothing would ever reschedule it: the original stranding bug. Put
+/// it back as "runnable with a fresh quantum" so it runs another slice and
+/// retries the notify on its next expiry, the same degradation the
+/// non-preemptible path takes.
+///
+/// `was_dequeued` is whether the caller actually removed `p` from the queue, so a
+/// process that was already non-runnable is not linked a second time.
+///
+/// # Safety
+///
+/// `p` must point into the process table.
+unsafe fn restore_after_failed_notify(p: *mut Proc, was_dequeued: bool) {
+    unsafe {
+        (*p)
+            .p_rts_flags
+            .fetch_and(!RtsFlags::NO_QUANTUM.bits(), Ordering::Relaxed);
+        (*p).p_cpu_time_left = ms_2_cpu_time((*p).p_quantum_size_ms);
+        if was_dequeued && (*p).is_runnable() {
+            // `dequeue` unlinked it, so a plain tail enqueue links it exactly
+            // once (a fresh slice, round-robin).
+            enqueue(p);
+        }
+        reset_proc_accounting(p);
+    }
+}
+
 /// Notify a process's user-space scheduler that it has run out of quantum.
 ///
 /// Sets `RTS_NO_QUANTUM` (which dequeues the process) and sends a
-/// `SCHEDULING_NO_QUANTUM` message to the scheduler.
+/// `SCHEDULING_NO_QUANTUM` message to the scheduler. If the send cannot be
+/// delivered, the process is restored to runnable with a fresh quantum rather
+/// than being stranded (see [`restore_after_failed_notify`]).
 ///
 /// # Safety
 ///
@@ -640,7 +673,8 @@ pub unsafe fn notify_scheduler(p: *mut Proc) {
         let old_flags = (*p).p_rts_flags.load(Ordering::Relaxed);
         (*p).p_rts_flags
             .store(old_flags | rts_flag.bits(), Ordering::Relaxed);
-        if old_flags == 0 && !(*p).is_runnable() {
+        let dequeued = old_flags == 0 && !(*p).is_runnable();
+        if dequeued {
             dequeue(p);
         }
 
@@ -654,8 +688,17 @@ pub unsafe fn notify_scheduler(p: *mut Proc) {
         // The scheduler endpoint is at p->p_scheduler->p_endpoint
         let sched_ep = (*(*p).p_scheduler).p_endpoint;
         let result = crate::ipc::mini_send(p, sched_ep, msg.as_mut_ptr(), crate::ipc::FROM_KERNEL);
-        // If the send fails, the scheduler will pick it up later
-        let _ = result;
+        // The send can fail even though `p_scheduler` points at SCHED: the
+        // endpoint may be recycled or invalid (`EDEADSRCDST`), or the send can be
+        // refused because it would close an IPC cycle (`ELOCKED`). C panics here
+        // (`kernel/proc.c` notify_scheduler), but a failed notify must not crash
+        // the kernel: `p` is currently non-runnable with no message in flight, so
+        // restore it to run another slice and retry rather than strand it. A real
+        // scheduler drains the queue, so the retry converges.
+        if result != crate::ipc::OK {
+            restore_after_failed_notify(p, dequeued);
+            return;
+        }
 
         // Reset accounting
         reset_proc_accounting(p);
@@ -1405,6 +1448,50 @@ mod tests {
                 cur = (*cur).p_nextready;
             }
             assert!(runqueues_ok());
+        }
+    }
+
+    #[test]
+    fn test_notify_scheduler_failure_restores_runnable() {
+        unsafe {
+            let _lock = SchedTestLock::acquire();
+            proc_init();
+            clear_run_queues();
+            let rp = make_test_proc(0, 0);
+            (*rp).p_quantum_size_ms = 100;
+
+            // The running proc is linked; a failed notify must put it back so it
+            // can run another slice, not strand it non-runnable. Reproduce the
+            // pre-send state notify_scheduler leaves on the failure branch:
+            // NO_QUANTUM set and the proc dequeued.
+            enqueue(rp);
+            (*rp)
+                .p_rts_flags
+                .store(RtsFlags::NO_QUANTUM.bits(), Ordering::Relaxed);
+            dequeue(rp);
+            (*rp).p_cpu_time_left = 0;
+            assert!(pick_proc().is_none(), "the stranded proc must not be runnable");
+
+            restore_after_failed_notify(rp, true);
+
+            assert_eq!(
+                (*rp).p_rts_flags.load(Ordering::Relaxed),
+                0,
+                "a failed notify must clear NO_QUANTUM"
+            );
+            assert_eq!(
+                (*rp).p_cpu_time_left,
+                ms_2_cpu_time(100),
+                "a failed notify must renew the quantum"
+            );
+            assert_eq!(pick_proc(), Some(rp), "the proc must be re-enqueued");
+            assert!(runqueues_ok());
+
+            // Clean up.
+            (*rp)
+                .p_rts_flags
+                .store(RtsFlags::SLOT_FREE.bits(), Ordering::Relaxed);
+            dequeue(rp);
         }
     }
 

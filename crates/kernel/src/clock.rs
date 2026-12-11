@@ -508,7 +508,27 @@ pub unsafe fn context_stop(p: *mut Proc) {
                 (*p).p_cpu_time_left -= delta;
             } else {
                 (*p).p_cpu_time_left = 0;
-                // Quantum exhausted — renew or notify scheduler.
+                // Quantum exhausted. On x86_64 the timer ISR runs with the
+                // interrupted process either in user mode (the usual case) or
+                // with interrupts masked by the syscall entry, so notifying the
+                // scheduler from here cannot collide with that process's own
+                // IPC. On riscv64 and aarch64 a tick can be taken in kernel mode
+                // while the current process is mid-syscall with a
+                // `mini_send`/`mini_receive` in flight. Notifying here would
+                // have the kernel's SCHEDULING_NO_QUANTUM send compete with that
+                // syscall for the process's single SENDING slot and `p_sendmsg`
+                // buffer: the kernel send sets SENDING first, and the syscall's
+                // own send then neither links into its real destination's caller
+                // queue nor keeps its message, so the syscall blocks forever
+                // waiting for a reply that was never sent. Defer the notify to
+                // the trap-exit boundary (riscv64's `riscv_post_syscall`,
+                // aarch64's `aarch64_post_syscall` for kernel-mode ticks and its
+                // timer callback for user-mode ticks), matching C's
+                // `switch_to_user`, which calls `proc_no_time` only there:
+                //       "We must do it only here as we are sure that a
+                //        possible out-of-quantum message to the scheduler will
+                //        not collide with the regular ipc"
+                #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
                 crate::sched::proc_no_time(p);
             }
         }

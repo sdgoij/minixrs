@@ -201,15 +201,30 @@ fn is_system_proc(rmp: &SchedProc) -> bool {
 
 // Scheduling operations
 
-/// Handle a process running out of quantum — lower its priority.
+/// Handle a process running out of quantum: reschedule it.
+///
+/// C's default policy lowers `priority` by one each time a process exhausts its
+/// quantum and relies on `balance_queues` (a CLOCK timer every `BALANCE_TIMEOUT`
+/// seconds) to pull it back up. This port cannot use that policy: every server
+/// here runs at the same queue as init and its children (`SRV_Q == USER_Q`), and
+/// the console pump wakes the tty server every couple of ticks, so a user
+/// process demoted below the servers is repeatedly preempted by a server that is
+/// always ready and starves (measured: aarch64 `coreutils-minix` hung
+/// intermittently under full ownership while demoting, and passed 4/4 with the
+/// demotion removed). Keeping the process at its `max_priority` gives fair
+/// round-robin among equal-priority user processes without that starvation. A
+/// process that has not yet been balanced up (`priority > max_priority`) is also
+/// restored here, so a stale demotion from an earlier `do_nice` cannot linger.
 pub unsafe fn do_noquantum(source: i32) -> Result<(), i32> {
     let proc_nr = unsafe { sched_isokendpt(source)? };
     let base = SCHED_PROC.as_ptr();
     let rmp = unsafe { &mut *base.add(proc_nr) };
 
-    if rmp.priority < MIN_USER_Q {
-        rmp.priority += 1; // lower priority
-    }
+    // Restore any demotion left over from a previous policy so the process
+    // stays at its max priority; a quantum expiry is then a plain round-robin
+    // reschedule at that priority (see the doc comment for why this port does
+    // not demote).
+    rmp.priority = rmp.max_priority.min(NR_SCHED_QUEUES as u32 - 1);
 
     unsafe { schedule_process_local(rmp) }
 }
@@ -471,13 +486,19 @@ unsafe fn schedule_process(rmp: &SchedProc, flags: u32) -> Result<(), i32> {
         -1i32
     };
 
-    // Placement-only: the kernel stays the scheduler. Skipping SYS_SCHEDCTL
-    // leaves the target's `p_scheduler` NULL, so `proc_no_time` only renews the
-    // quantum and never calls `notify_scheduler` (whose lost wake wedged RISC-V
-    // file reads under load; see `.notes/sched_placement.md`). SYS_SCHEDULE still
-    // updates the priority, quantum and CPU: the CPU hint lands through
-    // `apply_cpu_hint` in `do_schedule_handler`, whose `p_scheduler` check is
-    // disabled. `sys_schedctl` is retained for the fully SCHED-owned path.
+    // Take over scheduling the process (p_scheduler = SCHED), then apply the
+    // parameters. C splits this: `do_start_scheduling` calls sys_schedctl once
+    // and `schedule_process` only calls sys_schedule. Doing both here is
+    // idempotent (SYS_SCHEDCTL with flags 0 only writes p_scheduler) and also
+    // covers the do_noquantum/do_nice reschedules. With p_scheduler set,
+    // `proc_no_time` notifies SCHED on a quantum expiry; the kernel defers that
+    // notify to the trap-exit boundary so it cannot collide with the process's
+    // own IPC (see `kernel::clock::context_stop`).
+    let ctl_r = sys_schedctl(rmp.endpoint, 0, 0, 0);
+    if ctl_r != 0 {
+        return Err(ctl_r);
+    }
+
     let schedule_r = sys_schedule(rmp.endpoint, new_prio, new_quantum, new_cpu);
     if schedule_r != 0 {
         return Err(schedule_r);
@@ -489,11 +510,6 @@ unsafe fn schedule_process(rmp: &SchedProc, flags: u32) -> Result<(), i32> {
 /// scheduler for the target. Sets p->p_scheduler = caller on the kernel
 /// Proc struct, which enables do_schedule_handler's caller check.
 /// Matching C: do_schedctl.c lines 41-42.
-///
-/// Retained for the fully SCHED-owned scheduling path (`p_scheduler = SCHED`),
-/// which waits on fixing `notify_scheduler`'s lost wake. `schedule_process` does
-/// not call it today: placement-only leaves the kernel the scheduler.
-#[allow(dead_code)]
 fn sys_schedctl(endpoint: i32, priority: i32, quantum: i32, cpu: i32) -> i32 {
     let mut msg = [0u8; 64];
     // Message layout matching do_schedctl_handler offsets.
@@ -573,7 +589,6 @@ pub fn sched_server_main() {
         // Syscall numbers for IPC.
         const RECEIVE_CALL: u64 = 47;
         const SEND_CALL: u64 = 46;
-        const SENDNB_CALL: u64 = 51;
         const ANY: i32 = 0x0000ffff;
 
         // Notification message type (matching C MINIX NOTIFY_MESSAGE = 0x1000).
@@ -610,36 +625,23 @@ pub fn sched_server_main() {
             let status = match msg.m_type {
                 SCHEDULING_NO_QUANTUM => {
                     // Kernel sends this — the source IS the endpoint of
-                    // the process that ran out of quantum.
-                    // For NO_QUANTUM, the kernel doesn't expect a reply.
-                    // Skip the reply below (we still need to process it).
+                    // the process that ran out of quantum. C's SCHED does the
+                    // work and `continue`s without replying (`is_ipc_notify` /
+                    // IPC_FLG_MSG_FROM_KERNEL branch in servers/sched/main.c).
+                    // A reply here would be a spurious message delivered into a
+                    // process that may be blocked in `receive(ANY)`; the sender
+                    // is never waiting for one, so do not send it. A failed
+                    // do_noquantum is a slot-table inconsistency, not a reason
+                    // to deliver a message the target did not ask for.
                     match unsafe { do_noquantum(src_ep) } {
-                        Ok(()) => {
-                            // Reply to the process that lost quantum
-                            // with just SEND (not SENDREC), because the
-                            // target is not expecting a message from us.
-                            msg.m_type = OK;
-                            unsafe {
-                                minix_rt::syscall2(
-                                    SENDNB_CALL,
-                                    src_ep as u64,
-                                    &mut msg as *mut arch_common::ipc::Message as u64,
-                                );
-                            }
-                            continue;
-                        }
-                        Err(e) => {
-                            msg.m_type = e;
-                            unsafe {
-                                minix_rt::syscall2(
-                                    SENDNB_CALL,
-                                    src_ep as u64,
-                                    &mut msg as *mut arch_common::ipc::Message as u64,
-                                );
-                            }
-                            continue;
+                        Ok(()) => {}
+                        Err(_e) => {
+                            // SCHED has no slot for the endpoint, which should
+                            // not happen for a started process. C prints a
+                            // warning and continues; there is no reply to send.
                         }
                     }
+                    continue;
                 }
                 SCHEDULING_START | SCHEDULING_INHERIT => {
                     match unsafe {
@@ -937,32 +939,47 @@ mod tests {
 
     #[test]
     #[ignore = "requires kernel_call (ring 0)"]
-    fn test_noquantum_lowers_priority() {
+    fn test_noquantum_keeps_priority() {
         let _g = setup();
         unsafe {
-            do_start_scheduling(SCHEDULING_START, 3, -4, USER_Q, 100, -3).unwrap();
+            do_start_scheduling(
+                SCHEDULING_START,
+                3,
+                arch_common::com::RS_PROC_NR,
+                USER_Q,
+                100,
+                arch_common::com::PM_PROC_NR,
+            )
+            .unwrap();
 
             do_noquantum(3).unwrap();
             let rmp = sched_proc(3);
-            // Priority should be lowered by 1.
-            assert_eq!(rmp.priority, USER_Q + 1);
+            // This port reschedules at the same priority instead of demoting.
+            assert_eq!(rmp.priority, USER_Q);
         }
     }
 
     #[test]
     #[ignore = "requires kernel_call (ring 0)"]
-    fn test_noquantum_clamps_at_min() {
+    fn test_noquantum_does_not_demote() {
         let _g = setup();
         unsafe {
-            do_start_scheduling(SCHEDULING_START, 3, -4, MIN_USER_Q, 100, -3).unwrap();
+            do_start_scheduling(
+                SCHEDULING_START,
+                3,
+                arch_common::com::RS_PROC_NR,
+                USER_Q,
+                100,
+                arch_common::com::PM_PROC_NR,
+            )
+            .unwrap();
 
-            // Lower several times.
             for _ in 0..5 {
                 let _ = do_noquantum(3);
             }
             let rmp = sched_proc(3);
-            // Should not go above MIN_USER_Q.
-            assert_eq!(rmp.priority, MIN_USER_Q);
+            // A quantum expiry never lowers the priority below max_priority.
+            assert_eq!(rmp.priority, USER_Q);
         }
     }
 
@@ -971,14 +988,20 @@ mod tests {
     fn test_balance_queues_restores_priority() {
         let _g = setup();
         unsafe {
-            do_start_scheduling(SCHEDULING_START, 4, -4, USER_Q, 100, -3).unwrap();
+            do_start_scheduling(
+                SCHEDULING_START,
+                4,
+                arch_common::com::RS_PROC_NR,
+                USER_Q,
+                100,
+                arch_common::com::PM_PROC_NR,
+            )
+            .unwrap();
 
-            // Lower priority via noquantum.
-            do_noquantum(4).unwrap();
-            let rmp = sched_proc(4);
-            assert_eq!(rmp.priority, USER_Q + 1);
+            // Simulate a demotion (this port does not demote, but balance must
+            // still restore a priority that is below max_priority).
+            sched_proc_mut(4).priority = USER_Q + 1;
 
-            // Balance should restore it.
             balance_queues();
             let rmp = sched_proc(4);
             assert_eq!(rmp.priority, USER_Q);

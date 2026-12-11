@@ -70,11 +70,11 @@ after each wave.
 | SMP-017 | M3 | riscv PLIC per-hart contexts and IPI dispatch | `crates/arch-riscv64/src/plic.rs`, `crates/arch-riscv64/src/trap.rs` | SMP-016 | closed: not needed while device IRQs are BSP-pinned (APs wake on the SBI software interrupt) |
 | SMP-018 | M4 | aarch64 DTB CPU enumeration and PSCI CPU_ON | `crates/arch-common/src/fdt.rs`, `crates/arch-aarch64/src/psci.rs` (new), `crates/arch-aarch64/src/lib.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-007 | done |
 | SMP-019 | M4 | aarch64 per-core GICv2, SGI IPI, IAR/EOIR dispatch | `crates/arch-aarch64/src/cpulocals.rs`, `crates/arch-aarch64/src/gic.rs`, `crates/arch-aarch64/src/lib.rs`, `crates/arch-aarch64/src/exception.rs`, `crates/kernel-boot/src/aarch64.rs`, `crates/xtask/src/gate.rs` | SMP-018 | done |
-| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | done: SMP-020c done on all three arches; SMP-020d placement is live, with SCHED choosing the CPU on fork and the kernel honouring the hint, gated by `smp-place` on all three arches. Fully SCHED-owned scheduling is future work in `.notes/sched_placement.md` |
+| SMP-020 | M5 | umbrella: userspace-facing CPU plumbing, split into SMP-020c (the real started-CPU count in `sysconf` and `/proc/cpuinfo`) and SMP-020d (`pick_cpu` choosing an allowed CPU and the kernel honouring the CPU hint) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/fs/src/procfs/`, `crates/minix-libc/src/c_sys.rs` | SMP-008 | done: SMP-020c done on all three arches; SMP-020d placement is live, with SCHED choosing the CPU on fork and the kernel honouring the hint, gated by `smp-place` on all three arches. Full SCHED ownership (`p_scheduler = SCHED`, quantum notify) landed 2026-12-11; see `.notes/sched_placement.md` |
 | SMP-020a | M5 | x86 schedule-IPI handshake: AP idles with interrupts on, 0xF1 handler records the IPI and EOIs the LAPIC, BSP acks with a bounded poll | `crates/arch-x86_64/src/apic.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/ap_trampoline.rs`, `crates/kernel-boot/src/main.rs`, `crates/xtask/src/gate.rs` | SMP-014c | done |
 | SMP-020b | M5 | riscv64 schedule-IPI handshake: AP enables SSIE+SIE and idles in `wfi`, the SBI software-interrupt trap credits a global ack counter, BSP sends IPIs and polls | `crates/arch-riscv64/src/trap.rs`, `crates/kernel/src/smp.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/xtask/src/gate.rs` | SMP-016 | done |
 | SMP-020c | M5 | expose the real started-CPU count to userspace: `/proc/cpuinfo` prints one block per processor from the kernel's `GET_MACHINE` reply, and `sysconf(_SC_NPROCESSORS_CONF/ONLN)` reads that file because a kernel call is denied to an ordinary process | `crates/minix-rt/src/lib.rs`, `crates/minix-libc/src/c_sys.rs`, `crates/fs/src/procfs/cpuinfo.rs`, `crates/fs/src/procfs/root.rs` | SMP-008 | done on all three arches: the `smp-cpus` gate runs `tools/smoke/smp-cpus.tsv` (`coreutils nproc --all`, whole-line `2`) under `-smp 2` and is registered in `ARCH_GATES` for x86, aarch64 and riscv64. The aarch64/riscv64 half was blocked by KNOWN_ISSUES item 99, an idle CPU holding a torn-down user address space; fixed 2026-12-09 by idling on the boot page table (progress log 2026-12-09) |
-| SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs` | SMP-020c | done: `pick_cpu` (least-loaded allowed CPU, `cpu_mask`, started-CPU count from `GET_MACHINE`) and `apply_cpu_hint`/`resolve_cpu_hint` are committed; PM registers init with `SCHEDULING_START`, sends `SCHEDULING_INHERIT` on fork and `SCHEDULING_STOP` on exit, and SCHED applies the CPU with `SYS_SCHEDULE`. SCHED is placement-only (`p_scheduler` NULL, kernel scheduling), so `proc_no_time` never reaches the `notify_scheduler` lost wake; fully SCHED-owned scheduling is future work in `.notes/sched_placement.md`. The `smp-place` gate proves a child placed on the AP by the hint on all three arches |
+| SMP-020d | M5 | SCHED `pick_cpu` chooses an allowed CPU and the kernel honours the CPU hint (`pick_cpu` currently always returns CPU 0) | `crates/servers/src/sched.rs`, `crates/servers/src/rs.rs`, `crates/kernel/src/sched.rs`, `crates/kernel/src/system.rs` | SMP-020c | done: `pick_cpu` (least-loaded allowed CPU, `cpu_mask`, started-CPU count from `GET_MACHINE`) and `apply_cpu_hint`/`resolve_cpu_hint` are committed; PM registers init with `SCHEDULING_START`, sends `SCHEDULING_INHERIT` on fork and `SCHEDULING_STOP` on exit, and SCHED applies the CPU with `SYS_SCHEDULE`. Full SCHED ownership landed 2026-12-11: `p_scheduler = SCHED`, the `notify_scheduler` lost wake fixed by a trap-exit deferral on riscv64/aarch64, `do_noquantum` reschedules without demoting, and `cargo xtask gate-arches` green. The `smp-place` gate proves a child placed on the AP by the hint on all three arches. Details in `.notes/sched_placement.md` |
 | SMP-021 | M6 | Remote TLB shootdown narrowed to the CPUs running the target address space on x86_64 and riscv64; aarch64's `tlbi ...is` broadcasts (no per-CPU IPI) | `crates/kernel/src/pagetable.rs`, arch HALs | SMP-020 | done |
 | SMP-022 | M6 | Allocator locks and cross-CPU stress | `crates/kernel/src/vm.rs`, `crates/arch-*/src/alloc.rs` | SMP-021 | done |
 | SMP-030 | M5 | riscv64 AP local timer: each AP arms its own per-hart `stimecmp`; a per-CPU tick counter and a boot self-check prove the tick | `crates/arch-riscv64/src/clint.rs`, `crates/kernel-boot/src/riscv64.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/clock.rs`, `crates/xtask/src/gate.rs` | SMP-021 | done |
@@ -784,6 +784,24 @@ interrupts disabled on entry.
   Fully SCHED-owned scheduling (`p_scheduler = SCHED`, `notify_scheduler` on
   quantum expiry) remains future work, gated on the `notify_scheduler` lost wake
   recorded in `.notes/sched_placement.md`.
+
+- 2026-12-11: SMP-020d is now fully SCHED-owned (`p_scheduler = SCHED`). The
+  `notify_scheduler` lost wake was root-caused: on riscv64 and aarch64 a timer
+  tick can land in kernel mode while the current process is mid-syscall, so
+  `notify_scheduler`'s `SCHEDULING_NO_QUANTUM` send raced the syscall's own IPC
+  for the process's single SENDING slot and `p_sendmsg` buffer, losing the
+  syscall's message. C avoids this by calling `proc_no_time` only in
+  `switch_to_user` ("we are sure ... will not collide with the regular ipc").
+  Fixed by deferring the notify to the trap-exit boundary
+  (`riscv_post_syscall`, `aarch64_post_syscall`, and aarch64's user-mode tick),
+  by panicking on a failed notify (matching C), by not replying to the kernel's
+  `SCHEDULING_NO_QUANTUM`, and by having `do_noquantum` reschedule at
+  `max_priority` instead of demoting (the port-specific polling tty at the same
+  queue starves a demoted user process when C's 5 s `balance_queues` is not
+  wired). Full ownership is green: `boot`, `fork`, `smp`, `smp-exec`,
+  `smp-ipc`, `smp-cpus`, `smp-place`, `coreutils-minix` on x86_64/aarch64/
+  riscv64, and `cargo xtask gate-arches` -> "gate-arches: every arch gate
+  passed". Details in `.notes/sched_placement.md`.
 
 ## SMP-014 design note
 

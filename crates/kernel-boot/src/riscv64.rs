@@ -461,6 +461,29 @@ pub unsafe extern "C" fn kmain(hart_id: u64, dtb_ptr: u64) -> ! {
                 return;
             }
 
+            // Deferred quantum-expiry notify. On riscv64 the timer tick runs
+            // inside this trap handler, so `kernel::clock::context_stop` only
+            // zeroes `p_cpu_time_left` there rather than calling
+            // `notify_scheduler` mid-syscall, where the kernel's send would race
+            // an in-flight `mini_send`/`mini_receive` for the process's SENDING
+            // slot. Do it here, at the syscall/trap-exit boundary, where the
+            // process has no IPC in flight: the riscv64 equivalent of C's
+            // `switch_to_user` proc_no_time call. `proc_no_time` renews the
+            // quantum for a kernel-scheduled process and notifies SCHED for a
+            // preemptible user process (setting NO_QUANTUM and dequeuing it),
+            // so the `rts` read below then picks a new process.
+            let caller_rts = unsafe {
+                (*caller)
+                    .p_rts_flags
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            };
+            if caller_rts == 0
+                && !kernel::table::is_kernel_nr(unsafe { (*caller).p_nr })
+                && unsafe { (*caller).p_cpu_time_left } == 0
+            {
+                unsafe { kernel::sched::proc_no_time(caller) };
+            }
+
             let rts = unsafe {
                 (*caller)
                     .p_rts_flags
