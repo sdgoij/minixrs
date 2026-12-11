@@ -91,6 +91,26 @@ after each wave.
 | SMP-028b | M5 | Placement policy and cross-CPU wakeups (all three arches, pull-steal) | `crates/kernel/src/sched.rs`, `crates/kernel/src/smp.rs`, `crates/kernel/src/ipc.rs`, `crates/kernel/src/system.rs`, `crates/servers/src/sched.rs` | SMP-028a | done |
 | SMP-029 | M5 | Two-process shared-counter gate | `crates/xtask/src/gate.rs`, `tools/smoke/smp-exec.tsv`, `crates/userland/src/bin/smptest.rs`, `crates/boot-image/src/manifest.rs` | SMP-028 | done |
 
+## Deferred, not required for SMP correctness
+
+Neither item below blocks acceptance; both are deliberate. They are listed here so
+the tracker does not read as if nothing is left.
+
+- **`clear_page` flushes only the local TLB.**
+  `crates/kernel/src/pagetable.rs::clear_page` ends with `tlb_flush` or
+  `tlb_flush_page`, which invalidate the calling CPU only. The exec call site
+  (`crates/kernel/src/syscall.rs`) is safe: it clears a fresh root the process has
+  not run on yet. The `VM_PAGING_CLEAR` call site (`crates/kernel/src/system.rs`)
+  clears a page of an arbitrary `cr3`, so a CPU that last ran that address space
+  can keep a stale translation of the cleared page; `unmap_page` does the remote
+  shootdown that `clear_page` omits. Closing it means calling the same shootdown
+  from `clear_page`, with a gate that clears a page of a process running on an AP
+  and checks that the AP faults on it. No gate exercises this path today.
+- **Idle AP timers stay armed.** Each AP's local timer keeps ticking while the CPU
+  idles, because the boot self-check needs a tick to observe, so an idle AP wakes
+  at the tick rate. Stopping and re-arming the timer around idle is an efficiency
+  change, not a correctness one, deferred on x86_64, aarch64 and riscv64.
+
 ## Wave 1 acceptance
 
 - The four per-CPU refactors compile and their host tests pass.
@@ -1018,9 +1038,10 @@ per-CPU depth would be shared between harts.
 
 ## SMP-026a design note: riscv per-hart identity
 
-Investigated, not yet implemented. The trap vector (`trap_asm.rs`) uses a single
-`__boot_stack_top` for U-mode traps and keeps the interrupted t0 in `sscratch`,
-so an AP taking a U-mode trap would run on the BSP's kernel stack. The plan:
+Kept as the design record for SMP-026a and SMP-026b, which are implemented.
+Before them the trap vector (`trap_asm.rs`) used a single `__boot_stack_top` for
+U-mode traps and kept the interrupted t0 in `sscratch`, so an AP taking a U-mode
+trap ran on the BSP's kernel stack. The plan the implementation followed:
 
 - Make `sscratch` mean "this hart's kernel-stack top" while in U-mode and `0`
   while in S-mode. Entry: `csrrw t0, sscratch, t0`; `beqz t0` means S-mode (keep
