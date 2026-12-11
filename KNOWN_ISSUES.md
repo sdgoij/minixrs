@@ -198,15 +198,6 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     `minix-libc`'s futex condvar (`crates/minix-libc/src/pthread.rs`).
     (`.notes/toolchain_in_os.md`, `tools/smoke/rustc.tsv`)
 
-98. **The minixfs builder panics on a full filesystem instead of reporting it (found 2026-12-09).**
-    When `BOOT_BINS` outgrows the configured `MINIXFS_BLOCKS`, `alloc_zone` returns a zone past
-    the image and `add_dirent` indexes `data[off + e_off..off + e_off + 4]` beyond the buffer,
-    so the builder dies with `range end index 16777220 out of range for slice of length
-    16777216` rather than a clear "filesystem full" error. Reproduced by building the riscv64
-    test image (`build-riscv64-test`, 4096 blocks = 16 MiB) after `/bin/smpipc` was added to
-    `BOOT_BINS`; the recipe now requests 8192 blocks like aarch64, but the builder still has no
-    out-of-space check. (`crates/boot-image/src/minixfs.rs`, `Justfile`)
-
 ---
 
 ## RISC-V (`[riscv]`)
@@ -350,6 +341,18 @@ user-execution stall it masked, are under `# Resolved issues`.
 # Resolved issues
 
 ## Cross-arch (`[all]`)
+
+98. **~~The minixfs builder panics on a full filesystem instead of reporting it~~: FIXED
+    (2026-12-11).** `alloc_zone` now refuses a zone at or past `total_blocks` before any caller
+    indexes it, so a payload that outgrows the image panics with `minixfs: out of zones - at
+    least N zones needed, MINIXFS_BLOCKS is M; raise MINIXFS_BLOCKS` instead of the opaque
+    slice-range panic (or `write_zone`'s out-of-bounds assert) that indexing a zone past the
+    image produced. `build_minixfs` is split into the env-reading wrapper and a
+    `build_minixfs_sized` helper, so `a_payload_bigger_than_the_filesystem_is_refused` builds a
+    deliberately tiny 64-block image without touching the process environment; it was red before
+    the guard (`zone 64 out of bounds`) and is green after. `cargo test -p boot-image` passes all
+    22, and `just build-x86` plus `just build-riscv64-test` (the 8192-block test build) both
+    succeed. (`crates/boot-image/src/minixfs.rs`)
 
 7. **~~Server Phase 12/13 stubs~~: procfs is wired and mounted (2026-11-17).** The server is
    boot process 21 (`PROC_FS_PROC_NR`), built as `/sbin/procfs` from

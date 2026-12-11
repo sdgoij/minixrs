@@ -446,6 +446,16 @@ impl MinixFs {
     }
 
     fn alloc_zone(&mut self) -> u32 {
+        // A zone at or past `total_blocks` is not storage: a caller that indexes it reads past
+        // `data`, which is the opaque slice-range panic `add_dirent` produced (KNOWN_ISSUES 98).
+        // Refuse at allocation, before any caller can index, and name the env var that grows it.
+        assert!(
+            self.next_zone < self.total_blocks,
+            "minixfs: out of zones - at least {} zones needed, MINIXFS_BLOCKS is {}; \
+             raise MINIXFS_BLOCKS",
+            self.next_zone + 1,
+            self.total_blocks
+        );
         let z = self.next_zone;
         self.next_zone += 1;
         self.set_zone_used(z);
@@ -584,6 +594,16 @@ pub fn build_minixfs(files: &[(&'static str, Vec<u8>)]) -> Vec<u8> {
         .unwrap_or(DEFAULT_BLOCKS);
     let inodes_env = std::env::var("MINIXFS_INODES").ok();
     let inodes = inode_count(inodes_env.as_deref());
+    build_minixfs_sized(files, total_blocks, inodes)
+}
+
+/// Build the standard layout at an explicit size, so a test can exercise a small image
+/// without setting `MINIXFS_BLOCKS` in the process environment.
+fn build_minixfs_sized(
+    files: &[(&'static str, Vec<u8>)],
+    total_blocks: u32,
+    inodes: u32,
+) -> Vec<u8> {
     let mut fs = MinixFs::new(total_blocks, inodes);
 
     let root_zone = fs.create_directory(ROOT_INODE, ROOT_INODE);
@@ -762,6 +782,19 @@ mod tests {
     fn a_payload_bigger_than_the_inode_table_is_refused() {
         let files = named_files(INODES as usize + 8);
         let _ = build_minixfs(&files);
+    }
+
+    /// A payload that outgrows the image's zones is refused with a message naming
+    /// `MINIXFS_BLOCKS`, not the opaque slice-range panic that indexing a zone past the
+    /// buffer produced (KNOWN_ISSUES 98). Before the allocation-time check this input died
+    /// in `write_zone`'s assert with `zone 64 out of bounds`.
+    #[test]
+    #[should_panic(expected = "MINIXFS_BLOCKS")]
+    fn a_payload_bigger_than_the_filesystem_is_refused() {
+        // `MINIXFS_BLOCKS=64` is 256 KiB: the superblock, bitmaps and inode table fill the
+        // front, and one 256 KiB file needs more data zones than remain.
+        let files = vec![("/bin/big", vec![0u8; 256 * 1024])];
+        let _ = build_minixfs_sized(&files, 64, INODES);
     }
 
     #[test]
