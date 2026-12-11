@@ -374,6 +374,14 @@ coreutils cat mo3 | coreutils wc -l	6
 coreutils cat mq | coreutils more -n 3 mp && coreutils echo MORE-OK > mo2 && coreutils echo	
 coreutils cat mo2	MORE-OK
 coreutils echo AFTER-MORE	AFTER-MORE
+# A middle stage that reads all of its input before writing (`tr`) must not lose
+# that write: the downstream `wc` has to block on the pipe until `tr` closes its
+# end, then read the transformed stream. This is the direct-pipe shape
+# KNOWN_ISSUES 79 is about; it runs twice because the defect was state-dependent
+# (the second pipeline in a boot failed while the first passed).
+coreutils seq 1 3 > ts && coreutils echo TS-OK	TS-OK
+coreutils cat ts | coreutils tr a b | coreutils wc -l	3
+coreutils cat ts | coreutils tr a b | coreutils wc -l	3
 # The shell's multicall fallback: a bare name that is neither a builtin nor a file in
 # /bin or /sbin is re-executed as an applet of /bin/coreutils, with argv[0] naming it.
 # `echo` is a builtin, `wc` and `printf` are applets, so the pipelines cover both sides

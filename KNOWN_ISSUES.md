@@ -306,6 +306,37 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     open: the next instrument is the kernel's `PAGE_FAULT_INFO` for the dead stage, read over
     a QEMU monitor while the guest is still at the prompt.
 
+    **Re-checked 2026-12-11: not reproducible on the current tree, and the pipe path is
+    correct.** After the scheduler changes of 2026-12-09 to 2026-12-11 (`c59163ec1`, "give
+    SCHED full ownership of scheduling", and `b657ac715`, "relink a runnable process on a
+    priority change") the shape no longer fails on any arch here. On riscv64, a 16-step
+    boot whose steps were `coreutils cat ts | coreutils tr a b | coreutils wc -l`, plus one
+    `cat`-in-the-middle control, printed `3` every time, and a 55-step boot repeated the
+    3-line form, `cat big | tr a b | wc -l` over 200 lines (so `tr`'s write is split across
+    the 4096-byte pipe buffer), and `cat mq | more -n 3 mp | wc -l`, all green. The same
+    55-step boot was green on x86_64 and aarch64. On riscv64 a 69-step boot repeated
+    `cat big | wc -l`, `cat big | tee tee.out | wc -l` and `cat tee.out | wc -l` (the
+    two-stage shape the 2026-12-08 re-check tripped on), all green, and a full
+    `cargo xtask gate coreutils-minix --arch riscv64` was green with no `Unknown error 32`
+    in the log. `tools/smoke/coreutils-minix.tsv` now carries the `tr`-in-the-middle step
+    this item said was missing, so a recurrence is gated even though the defect could not
+    be reproduced here to watch that step fail first.
+
+    The pipe path was read again line by line and is not the defect. `do_pipe2` gives both
+    ends one vnode and one filp each (`R_BIT` and `W_BIT`); `pm_fork` and `do_dup2`
+    increment every inherited or duplicated filp's `filp_count`; `close_fd` clears the fd
+    before `close_filp` decrements, and `close_filp` resumes a parked reader only after the
+    count reaches zero; `pipe_check` reports EOF only when `find_filp_vp(vp, W_BIT)` is
+    null. A reference held by the shell parent, a child that inherited the fd, or a `dup2`
+    alias cannot leave another holder uncounted, so the reader cannot see EOF while the
+    middle stage holds a write end. That leaves the 2026-12-08 reading as the live
+    hypothesis: the last stage terminates before it reads, closing its read end, and the
+    middle's next write is EPIPE. The candidate is still item 5's attribution: a user-range
+    fault taken during a cross-address-space copy is recorded against `current_proc()` (the
+    executor, e.g. VFS or PFS) rather than the CR3 owner, so VM resolves or kills the wrong
+    process. The instrument this entry already names, the dead stage's `PAGE_FAULT_INFO`
+    over the QEMU monitor or the guest gdbstub at SIGSEGV delivery, is still the next step.
+
 ---
 
 ## AArch64 (`[aarch64]`)
