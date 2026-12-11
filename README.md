@@ -67,8 +67,9 @@ just debug aarch64            # Build and boot with GDB server on :1234
 cargo xtask gate qemu --arch aarch64        # Run the QEMU integration tests
 cargo xtask gate boot --arch aarch64        # Run the boot tests
 
-# SMP: append `-smp 2` to the qemu-system-* line (the recipes boot one CPU);
-# `cargo xtask gate smp --arch <arch>` boots two and checks both are online.
+# SMP: the boot recipes default to 2 CPUs (`-smp`); pass the trailing count to
+# override (`just run x86 256M 4`, `just run-x86 256M 4`, `just debug x86 1`).
+# `cargo xtask gate smp --arch <arch>` checks both CPUs are online.
 
 # wasm32 — the same system in a browser tab (run from a Linux host; see above)
 sh tools/wasm-browser/build.sh    # Build the artifacts and stage the page's copies of them
