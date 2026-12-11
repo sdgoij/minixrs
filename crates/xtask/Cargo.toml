@@ -2,6 +2,9 @@
 name = "xtask"
 version = "0.1.0"
 description = "Host-side build and gate tooling for minixrs, run as `cargo xtask`"
+# The `cargo xtask` alias runs this package without `--bin`; the test support
+# binary beside it must not become the default.
+default-run = "xtask"
 
 [package.edition]
 workspace = true

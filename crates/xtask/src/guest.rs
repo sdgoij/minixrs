@@ -237,15 +237,35 @@ fn pump(
     });
 }
 
+/// A child that echoes stdin to stdout as each read arrives.
+///
+/// The tests here and in `probe` run a real child as the stand-in serial
+/// console. `cat` cannot serve on Windows: its MSYS build buffers stdout when
+/// it is a pipe and flushes only at EOF, so a line written by
+/// [`Guest::send_paced`] stays invisible while stdin is open. This helper is
+/// built from `src/bin/echo_unbuffered.rs`, a sibling of the test binary.
+#[cfg(test)]
+pub(crate) fn echo_command() -> Command {
+    let test_exe = std::env::current_exe().expect("the running test binary has a path");
+    let debug_dir = test_exe
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("the test binary lives in a deps directory");
+    Command::new(debug_dir.join(format!(
+        "echo_unbuffered{}",
+        std::env::consts::EXE_SUFFIX
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_paced_send_reaches_a_real_child_and_the_console_is_read_back() {
-        // `cat` echoes what it is given, which is the same pipe arrangement the
-        // probes use: bytes in, transcript out, no QEMU needed.
-        let mut command = Command::new("cat");
+        // The helper echoes what it is given, which is the same pipe arrangement
+        // the probes use: bytes in, transcript out, no QEMU needed.
+        let mut command = echo_command();
         let mut guest = Guest::spawn(&mut command).unwrap();
         guest
             .send_paced("hello", Duration::from_millis(1))
@@ -256,14 +276,14 @@ mod tests {
 
     #[test]
     fn a_line_that_never_arrives_times_out() {
-        let mut command = Command::new("cat");
+        let mut command = echo_command();
         let guest = Guest::spawn(&mut command).unwrap();
         assert!(!guest.wait_for(b"never printed", Duration::from_millis(200)));
     }
 
     #[test]
     fn an_anchored_wait_ignores_what_was_already_there() {
-        let mut command = Command::new("cat");
+        let mut command = echo_command();
         let mut guest = Guest::spawn(&mut command).unwrap();
         guest
             .send_paced("first", Duration::from_millis(1))

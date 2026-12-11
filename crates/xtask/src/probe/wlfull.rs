@@ -142,10 +142,11 @@ fn panel_pid(guest: &Guest) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest::echo_command;
 
     #[test]
     fn the_last_panel_line_names_the_pid() {
-        let mut command = std::process::Command::new("cat");
+        let mut command = echo_command();
         let mut guest = Guest::spawn(&mut command).unwrap();
         guest
             .send_paced("wlpanel: ready pid=12", Duration::from_millis(1))

@@ -111,20 +111,20 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use crate::guest::echo_command;
 
     #[test]
     fn a_line_is_accepted_on_its_own_echo() {
-        // `cat` echoes whatever it is given, which is the pipe arrangement the
-        // probes use: bytes in, transcript out, no QEMU needed.
-        let mut command = Command::new("cat");
+        // The helper echoes whatever it is given, which is the pipe arrangement
+        // the probes use: bytes in, transcript out, no QEMU needed.
+        let mut command = echo_command();
         let mut guest = Guest::spawn(&mut command).unwrap();
         assert!(type_line(&mut guest, "/bin/diag wlscene", 1));
     }
 
     #[test]
     fn an_echoed_line_without_the_answer_is_a_failure() {
-        let mut command = Command::new("cat");
+        let mut command = echo_command();
         let mut guest = Guest::spawn(&mut command).unwrap();
         assert!(!type_line_and_wait(
             &mut guest,
