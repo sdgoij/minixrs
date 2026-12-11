@@ -473,6 +473,10 @@ const specs = [
   { slot: 6, entry: 'minix_server_ds', label: 'ds' },
   { slot: 2, entry: 'minix_server_rs', label: 'rs' },
   { slot: 0, entry: 'minix_server_pm', label: 'pm' },
+  // The scheduler, at `SCHED_PROC_NR`. `BOOT_IMAGE` names it on every target, and PM sends init's
+  // `SCHEDULING_START` to it before entering its own loop, so an absent instance leaves PM blocked
+  // on a peer that never answers and the boot stops there.
+  { slot: 4, entry: 'minix_server_sched', label: 'sched' },
   // The RAM disk block driver, at `RAMDISK_PROC_NR`. It owns device 0, which is
   // the boot filesystem image the host copies into this instance below — the wasm
   // equivalent of the kernel mapping the image on the hardware arches.
@@ -1328,6 +1332,7 @@ const servers = procs.filter((p) =>
     'ds',
     'rs',
     'pm',
+    'sched',
     'ramdisk',
     'vm',
     'mfs',

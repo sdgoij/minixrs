@@ -229,6 +229,26 @@ pub unsafe fn do_noquantum(source: i32) -> Result<(), i32> {
     unsafe { schedule_process_local(rmp) }
 }
 
+/// The priority and time slice a forked child inherits.
+///
+/// A parent this server tracks hands down its own values. A parent it has never been told about
+/// gets the defaults PM carries in the `SCHEDULING_INHERIT` message: C's rule for a parent a
+/// scheduler cannot know is to use init's settings, and those are exactly what PM asks for here.
+/// C's `sched_start_user` guarantees a non-PRIV parent is one SCHED tracks, so an unknown one is
+/// a PM bug there. This port has one reachable exception: the wasm loader creates a user process
+/// without PM forking it (`minix_proc_spawn_user`), and by the time that process forks, init may
+/// have exited and been stopped here too. Failing the fork would make `fork()` unusable from such
+/// a process, which is why the defaults are used instead.
+fn inherited_schedule(parent: i32, max_priority: u32, quantum: u32) -> (u32, u32) {
+    match unsafe { sched_isokendpt(parent) } {
+        Ok(parent_nr) => {
+            let parent_rmp = unsafe { sched_proc(parent_nr) };
+            (parent_rmp.priority, parent_rmp.time_slice)
+        }
+        Err(_) => (max_priority, quantum),
+    }
+}
+
 /// Start scheduling a process (SCHEDULING_START or SCHEDULING_INHERIT).
 pub unsafe fn do_start_scheduling(
     msg_type: i32,
@@ -288,11 +308,9 @@ pub unsafe fn do_start_scheduling(
             rmp.time_slice = quantum;
         }
         t if t == SCHEDULING_INHERIT => {
-            // Inherit priority/time slice from parent.
-            let parent_nr = unsafe { sched_isokendpt(parent)? };
-            let parent_rmp = unsafe { &*base.add(parent_nr) };
-            rmp.priority = parent_rmp.priority;
-            rmp.time_slice = parent_rmp.time_slice;
+            let (priority, time_slice) = inherited_schedule(parent, rmp.max_priority, quantum);
+            rmp.priority = priority;
+            rmp.time_slice = time_slice;
         }
         _ => return Err(EINVAL),
     }
@@ -860,6 +878,27 @@ mod tests {
             let rmp = sched_proc(5);
             assert_eq!(rmp.flags & IN_USE, 0);
         }
+    }
+
+    #[test]
+    fn test_inherit_falls_back_to_the_message_defaults_for_an_unknown_parent() {
+        let _g = setup();
+        unsafe {
+            // A tracked parent hands its own settings down.
+            let parent = sched_proc_mut(20);
+            parent.endpoint = 20;
+            parent.priority = 3;
+            parent.time_slice = 42;
+            parent.flags = IN_USE;
+        }
+        assert_eq!(inherited_schedule(20, 8, 100), (3, 42));
+
+        // The wasm loader creates a user process that PM never forked, so its
+        // child's parent can be a slot this server was never told about (slot 23
+        // there), and init may have exited by then too. The child gets the
+        // requested defaults rather than a failed fork.
+        assert_eq!(inherited_schedule(23, 8, 100), (8, 100));
+        assert_eq!(inherited_schedule(21, 7, 200), (7, 200));
     }
 
     #[test]

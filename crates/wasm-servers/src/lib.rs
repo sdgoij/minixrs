@@ -88,6 +88,20 @@ pub extern "C" fn minix_server_pm() -> i32 {
     0
 }
 
+/// The scheduler, at `SCHED_PROC_NR`.
+///
+/// It is a boot process on every target (`BOOT_IMAGE`), and the boot chain needs the instance
+/// present here too: PM hands init to SCHED with a `SCHEDULING_START` SENDREC before it enters its
+/// own loop (`sched_init`), so without one PM blocks on its second syscall, RS is never asked to
+/// start the boot servers, and the whole quiescence check fails at `every server reached its main
+/// loop`. It also answers the `SCHEDULING_INHERIT` and `SCHEDULING_QUERY` calls a fork makes, which
+/// is why the shell's external command could not start either.
+#[unsafe(no_mangle)]
+pub extern "C" fn minix_server_sched() -> i32 {
+    servers::sched::sched_server_main();
+    0
+}
+
 /// The RAM disk block driver. Its device 0 is the boot filesystem image, which the
 /// host copies into this instance at `RAMDISK_IMAGE_VA` before calling this — the
 /// wasm stand-in for the kernel mapping the image on the hardware arches.

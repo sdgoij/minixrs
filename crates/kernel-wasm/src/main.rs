@@ -185,12 +185,13 @@ pub extern "C" fn minix_proc_spawn(slot: i32, endpoint: i32) -> i32 {
 ///
 /// What is deliberately *not* copied from `do_fork` is its `RTS_NO_PRIV`. That flag is MINIX's
 /// "created, but the scheduler has not started it yet", and clearing it is `sched_start_user`'s
-/// job — reached here through `do_schedule_handler`, which there is no SCHED server to call in
-/// this harness. `minix_proc_spawn` above is what starts a process here (it stores a zero into
-/// `p_rts_flags`, which is the only reason the servers and INIT run at all), and `NO_PRIV` on
-/// its own makes a process unrunnable — `is_runnable` is `p_rts_flags == 0`. So matching
-/// `do_fork` line for line here would re-block the process the spawn just started: the program
-/// is never picked, its trace stays empty, and the run-queue check fails.
+/// job, reached through `do_schedule_handler`; a host-spawned process never goes through that,
+/// because the harness starts it here rather than PM starting it through SCHED. `minix_proc_spawn`
+/// above is what starts a process here (it stores a zero into `p_rts_flags`, which is the only
+/// reason the servers and INIT run at all), and `NO_PRIV` on its own makes a process unrunnable
+/// because `is_runnable` is `p_rts_flags == 0`. So matching `do_fork` line for line here would
+/// re-block the process the spawn just started: the program is never picked, its trace stays
+/// empty, and the run-queue check fails.
 ///
 /// The slot also goes into the kernel's image table, so the process is one the servers can see
 /// whether or not the host declared it in advance; see `minix_image_add`.

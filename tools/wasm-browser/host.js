@@ -106,6 +106,10 @@ export const SYSTEM_SPECS = [
   { slot: 6, entry: 'minix_server_ds', label: 'ds' },
   { slot: 2, entry: 'minix_server_rs', label: 'rs' },
   { slot: 0, entry: 'minix_server_pm', label: 'pm' },
+  // The scheduler, at `SCHED_PROC_NR`. `BOOT_IMAGE` names it on every target, and PM sends init's
+  // `SCHEDULING_START` to it before entering its own loop, so an absent instance leaves PM blocked
+  // on a peer that never answers and the boot stops there.
+  { slot: 4, entry: 'minix_server_sched', label: 'sched' },
   { slot: 11, entry: 'minix_server_ramdisk', label: 'ramdisk' },
   { slot: 8, entry: 'minix_server_vm', label: 'vm' },
   { slot: 7, entry: 'minix_server_mfs', label: 'mfs' },

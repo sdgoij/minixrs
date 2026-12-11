@@ -88,6 +88,10 @@ signatures worth knowing:
 - **Every server fails `reached its main loop`, and VFS's trace is a short prefix.** VFS is blocked
   on an absent peer during init. Find the mount it stopped at (the last syscall) and give that
   endpoint an instance. This is the `/proc` failure above.
+- **PM's trace is two syscalls, `SEND` then `SENDREC` to endpoint `4`, and everything downstream
+  fails.** PM is in `sched_init`, handing init to the scheduler before its own loop; the harness
+  has no `minix_server_sched` instance to answer. Every `BOOT_IMAGE` entry needs an instance, and
+  this one was missing when SCHED became the placement authority.
 - **`the kernel accepts every declared slot into its image table` fails.** A spec's slot cannot be
   added to the image table; check `minix_image_add` and that the slot is not already taken by a
   different process.
@@ -106,6 +110,11 @@ harness spec at one of those numbers must be that process. Above them, `boot.cjs
 test-only processes: slot 22 the program module, 23 a second program, 24 the unregistered DS
 client. Any new boot process needs its harness slot checked against those; the client moved off
 21 when procfs took it.
+
+A test-only slot is created by the host (`minix_proc_spawn_user`), not by PM's fork, so SCHED is
+never told about it. A fork from such a process names a parent SCHED has no slot for; `sched.rs`'s
+`inherited_schedule` gives the child the defaults PM asks for instead of failing the fork, which is
+why M7b step 5a (a host-spawned program forking) works at all.
 
 ## Publishing
 
