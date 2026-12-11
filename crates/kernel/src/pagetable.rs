@@ -425,7 +425,11 @@ pub unsafe fn unmap_page(cr3: u64, va: u64) -> Result<u64, PageTableError> {
 ///
 /// # Safety
 ///
-/// `cr3` must point to a valid root page table.
+/// `cr3` must point to a valid root page table, and the caller must hold the
+/// BKL at recursion depth one with interrupts disabled: on x86_64 and riscv64
+/// the remote shootdown drops and reacquires the lock around its wait. Both
+/// callers (the exec path and `VM_PAGING_CLEAR`) run inside a syscall or kernel
+/// call handler with that invariant.
 pub unsafe fn clear_page(cr3: u64, va: u64) -> Result<(), PageTableError> {
     unsafe {
         let levels = crate::hal::pt_levels();
@@ -485,6 +489,12 @@ pub unsafe fn clear_page(cr3: u64, va: u64) -> Result<(), PageTableError> {
         } else {
             crate::hal::tlb_flush_page(va);
         }
+        // The local flush covers only this CPU. A CPU still running this address
+        // space can hold the cleared translation and must be invalidated before
+        // the page is reused, exactly as `unmap_page` does. The exec call site
+        // clears a fresh root no CPU runs, so the mask is empty there; the
+        // `VM_PAGING_CLEAR` call site clears a live `cr3` and needs the IPI.
+        shoot_down_other_cpus(cr3);
         Ok(())
     }
 }

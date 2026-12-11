@@ -93,19 +93,9 @@ after each wave.
 
 ## Deferred, not required for SMP correctness
 
-Neither item below blocks acceptance; both are deliberate. They are listed here so
+The item below does not block acceptance; it is deliberate. It is listed here so
 the tracker does not read as if nothing is left.
 
-- **`clear_page` flushes only the local TLB.**
-  `crates/kernel/src/pagetable.rs::clear_page` ends with `tlb_flush` or
-  `tlb_flush_page`, which invalidate the calling CPU only. The exec call site
-  (`crates/kernel/src/syscall.rs`) is safe: it clears a fresh root the process has
-  not run on yet. The `VM_PAGING_CLEAR` call site (`crates/kernel/src/system.rs`)
-  clears a page of an arbitrary `cr3`, so a CPU that last ran that address space
-  can keep a stale translation of the cleared page; `unmap_page` does the remote
-  shootdown that `clear_page` omits. Closing it means calling the same shootdown
-  from `clear_page`, with a gate that clears a page of a process running on an AP
-  and checks that the AP faults on it. No gate exercises this path today.
 - **Idle AP timers stay armed.** Each AP's local timer keeps ticking while the CPU
   idles, because the boot self-check needs a tick to observe, so an idle AP wakes
   at the tick rate. Stopping and re-arming the timer around idle is an efficiency
@@ -823,6 +813,41 @@ interrupts disabled on entry.
   `smp-ipc`, `smp-cpus`, `smp-place`, `coreutils-minix` on x86_64/aarch64/
   riscv64, and `cargo xtask gate-arches` -> "gate-arches: every arch gate
   passed". Details in `.notes/sched_placement.md`.
+
+- 2026-12-11: `clear_page` now invalidates other CPUs, closing the last deferred
+  correctness item. `crates/kernel/src/pagetable.rs::clear_page` clears the leaf
+  and then calls `shoot_down_other_cpus(cr3)` after its local flush, in both the
+  split and non-split branches, mirroring `unmap_page`. That narrowing is the one
+  `unmap_page` already uses: only a CPU whose current proc's `p_seg.p_cr3` equals
+  the cleared root can hold the stale translation, and the BKL makes that mapping
+  stable across the walk. Both call sites meet the shootdown contract (BKL at
+  recursion depth one, interrupts disabled): `exec_elf_for_target` runs under
+  `SYS_EXEC_LOAD`/`SYS_EXEC` and `VM_PAGING_CLEAR` under `SYS_KERNEL_CALL`, and
+  each arch's syscall entry takes the BKL at depth one with IRQs masked
+  (`syscall_handler_c`, `trap_handler`, `el0_svc_handler`). The exec path clears a
+  fresh root no CPU runs, so its mask is empty by construction; `VM_PAGING_CLEAR`
+  clears a live root and now rings the CPUs running it. The early `Ok(())` when
+  the PTE is absent still returns before any flush. No range batching was added:
+  it would match `unmap_range`, which already calls `unmap_page` (and its
+  shootdown) once per page.
+
+  Evidence: `cargo test --workspace -j 4`, `cargo clippy --workspace --all-targets
+  -j 4 -- -D warnings`, `just check`, and `cargo xtask gate-arches` all pass. The
+  `smp-tlb` logs still show `SMP: tlb ack 1/1` and `ALL TESTS PASSED` on x86_64 and
+  riscv64; aarch64 compiles the shootdown to a no-op because `tlbi ...is` already
+  broadcasts. Limitation, stated plainly: there is no observed failing-then-passing
+  run for the new call. A live AP-stale-TLB test needs a page of a process
+  actually running on an AP to be cleared through `VM_PAGING_CLEAR`, and no gate
+  can set that up. Boot-test builds leave placement off, so APs are idle with no
+  user `p_cr3`; the SMP self-check runs before userland and calls
+  `smp_tlb_shootdown` directly, bypassing the narrow mask; the in-kernel `qemu`
+  suite is single-CPU; and the `smp-exec` userspace gate can place a child on an
+  AP but userland cannot invoke `VM_PAGING_CLEAR`, nor is there a deterministic
+  way to hold one of its pages live on the AP while the BSP clears it. The
+  narrowing rule itself is pinned on the host by
+  `test_shootdown_mask_selects_matching_root`,
+  `test_shootdown_mask_skips_idle_and_mismatch`, and
+  `test_shootdown_mask_caps_at_32_cpus`, so the fix reuses a tested decision.
 
 ## SMP-014 design note
 
