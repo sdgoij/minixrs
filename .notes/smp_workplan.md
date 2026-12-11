@@ -10,9 +10,10 @@ complete end to end: SCHED is the placement authority for user processes (init
 registered at boot, `SCHEDULING_INHERIT` on fork, `SCHEDULING_STOP` on exit),
 `pick_cpu` chooses the least-loaded started CPU, the kernel honours the hint,
 and the `smp-place` gate proves a forked child is placed on the AP by the hint
-on all three arches. SCHED is placement-only: the kernel still owns scheduling
-(`p_scheduler` NULL), and fully SCHED-owned scheduling waits on the
-`notify_scheduler` lost wake recorded in `.notes/sched_placement.md`. SMP-017 is
+on all three arches. SCHED now fully owns scheduling (`p_scheduler = SCHED`);
+the `notify_scheduler` lost wake is fixed by deferring the quantum notify to the
+trap-exit boundary on riscv64/aarch64, where no IPC is in flight, and
+`cargo xtask gate-arches` is green on all three arches. SMP-017 is
 closed as
 not needed. The design is in `.notes/smp.md`. This file is the supervisor's
 tracker: chunk IDs, file ownership, dependencies, acceptance, and the progress
