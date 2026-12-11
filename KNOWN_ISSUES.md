@@ -337,6 +337,39 @@ are arch-specific, `[env]` is tooling/platform, not kernel.
     process. The instrument this entry already names, the dead stage's `PAGE_FAULT_INFO`
     over the QEMU monitor or the guest gdbstub at SIGSEGV delivery, is still the next step.
 
+    *Checked 2026-12-11 (is item 5's forward path reachable from this pipeline? no, and its
+    victim would not be the last stage).* Every kernel copy that touches a user address in
+    `cat ts | tr a b | wc -l` either pre-checks page presence or addresses the running
+    process's own space. Pipe and file bytes move as `sys_safecopyfrom`/`sys_safecopyto`
+    magic grants (`crates/fs/src/pfs/read.rs::fs_readwrite`) through `grants::safecopy`,
+    which walks both the caller's and the magic granter's pages with `vm_check_range` and
+    returns `EFAULT_SRC`/`EFAULT_DST`; VFS builds those grants with `cpf_grant_magic`
+    (`crates/servers/src/vfs/grant.rs`), which never sets `CPF_TRY`, so the granter-side
+    check is not skipped. Path and stat buffers go through `sys_vircopy` and
+    `system::do_copy_common`, which pre-checks both endpoints before the CR3 switch even
+    when `CP_FLAG_TRY` is set. Message fetches go through `ipc::copy_from_user`, which
+    walks each page. Message delivery (`ipc::delivermsg`, `kernel_call_finish`) writes
+    into the receiver's space with no walk, but the target is the buffer the receiver
+    wrote before blocking: `sys_ipc_sendrec_handler`/`sys_ipc_receive_handler` point
+    `p_delivermsg_vir` at that same `msg_ptr`, so the page is present. The copies that do
+    lack a pre-check are `read_from_proc`/`write_to_proc`, `kernel_to_proc`, the
+    `do_vsafecopy` vector read and `data_copy_from`, whose target is always the caller or
+    the current space, plus `do_sigsend_handler`'s frame write and `do_trace_handler`'s
+    word moves, which do cross spaces but need a lazy stack/heap this tree does not have
+    (the deferred item-5 consumer), and none of those runs in a healthy pipeline.
+
+    Two consequences. First, the forward path is dormant for the copies this pipeline
+    performs, as item 5 intends, so item 79's fault-attribution hypothesis is unsupported
+    by reachability. Second, even where a kernel copy can fault, the victim is
+    `current_proc()`: `handle_page_fault` records the fault under `(*rp).group()` and
+    `handle_pagefault_for` (`crates/servers/src/vm/mod.rs`) resolves that endpoint's
+    space, so a fault during VFS's copy into a stage's buffer is attributed to VFS, not
+    the stage, and cannot explain the last stage dying by itself. The last stage's silent
+    status 11 reads instead as a user-mode fault in that stage that VM could not resolve
+    (item 63's family), attributed to the right process. Item 5 stays open (its own
+    decision needs a reproduced failing consumer) and item 79 stays open without a
+    fault-attribution cause.
+
 ---
 
 ## AArch64 (`[aarch64]`)
