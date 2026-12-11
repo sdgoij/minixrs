@@ -463,7 +463,8 @@ impl Pty {
 
     /// Slave write: transfer bytes from TTY output to the PTY output buffer.
     ///
-    /// Called by the TTY server's `tty_devwrite` hook.
+    /// Called by the TTY server's `tty_devwrite` hook. This only fills the buffer;
+    /// the server retries the master's select after the write's reply is sent.
     ///
     /// Returns `true` if space is available (`try` mode) or buffer has data.
     pub fn slave_write(&mut self, try_only: bool, src_data: &[u8], host: &mut dyn PtyHost) -> bool {
@@ -512,13 +513,13 @@ impl Pty {
             self.start_transfer();
         }
 
-        // The output buffer gained bytes: a master waiting to read is now ready.
-        self.select_retry(host);
-
         true
     }
 
     /// Echo one character to the output buffer.
+    ///
+    /// Like `slave_write`, this only fills the buffer; the server retries the
+    /// master's select after the triggering request's reply.
     pub fn slave_echo(&mut self, c: u8, host: &mut dyn PtyHost) {
         let space = TTY_OUT_BYTES - self.ocount;
         if space == 0 {
@@ -536,8 +537,6 @@ impl Pty {
         self.ocount += ocount;
         self.ohead = (self.ohead + ocount) % TTY_OUT_BYTES;
         self.start_transfer();
-        // Echoed bytes landed in the output buffer: wake a waiting master reader.
-        self.select_retry(host);
     }
 
     /// Cancel pending input (called by TTY icancel hook).
@@ -605,6 +604,10 @@ impl Pty {
     ///
     /// The ops found ready are cleared; the caller's next `CDEV_SELECT` re-arms
     /// whatever is still pending, so dropping them here loses nothing.
+    ///
+    /// The server must call this only *after* the request that changed readiness
+    /// has had its reply sent (the tty server's `pty_select_wake`): a wake raised
+    /// before the reply crosses it while VFS is an asynchronous cdev client.
     pub fn select_retry(&mut self, host: &mut dyn PtyHost) -> u32 {
         if self.select_ops == 0 {
             return 0;
@@ -1499,10 +1502,11 @@ mod tests {
         assert_eq!(r, 0);
         assert_eq!(host.select_wake_count, 1); // no new wake
 
-        // Add data: the write itself wakes the waiter, since the output buffer is
-        // what a master reader waits on.
+        // Add data; the server retries the pty select once the write's reply is
+        // out (a wake raised before it would cross the async reply).
         let mut host2 = MockHost::new();
         p.slave_write(false, b"data", &mut host2);
+        p.select_retry(&mut host2);
         assert_eq!(host2.select_wake_count, 1);
         assert_eq!(p.select_ops, 0, "the write satisfied the pending read");
 

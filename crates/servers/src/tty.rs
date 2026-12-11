@@ -1992,6 +1992,23 @@ fn is_pty_slave_line(minor: u32) -> bool {
     matches!(minor_to_pty(minor), Some((_, false)))
 }
 
+/// Re-evaluate a pty pair's master select interest and notify its waiter if it
+/// is now ready.
+///
+/// Called only *after* the `CDEV_*` request that changed readiness has had its
+/// reply sent. The tty is an asynchronous character driver, so VFS is idle in
+/// `RECEIVE` while the request is in flight; a notification raised before the
+/// blocking reply would resume VFS, which re-asks readiness with a `SENDREC`
+/// back to this server while the server is still blocked sending the reply. The
+/// two then cross and the tty/VFS pair wedges (seen as `ptytest`'s poll never
+/// returning, with the console write that follows stalling mid-line).
+fn pty_select_wake(idx: usize) {
+    if let Some(slave_tp) = line2tty(TTYPX_MINOR + idx as u32) {
+        let pty = unsafe { pty_by_index(idx) };
+        pty.select_retry(slave_tp);
+    }
+}
+
 /// PTY slave devread — no-op. Input arrives from the master writer
 /// straight through in_process; there is no device to poll.
 fn pty_slave_read(_tp: &mut Tty, _try_only: i32) -> i32 {
@@ -2056,9 +2073,9 @@ fn pty_slave_open(tp: &mut Tty, _try_only: i32) -> i32 {
 fn pty_slave_close(tp: &mut Tty, _try_only: i32) -> i32 {
     let pty = unsafe { pty_by_index(pty_slave_idx(tp)) };
     pty.slave_close();
-    // The slave going away makes its master readable (EOF), so a reader waiting
-    // on the master has to be woken here — it will never see another byte.
-    pty.select_retry(tp);
+    // The slave going away makes its master readable (EOF); the server retries
+    // the pty select after this close's reply is sent (`pty_select_wake`), so the
+    // wake cannot cross that reply.
     0
 }
 
@@ -2850,6 +2867,37 @@ fn as_bytes_mut<T>(v: &mut T) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((v as *mut T) as *mut u8, core::mem::size_of::<T>()) }
 }
 
+/// Send a task reply to VFS without blocking (C `chardriver_reply_task`'s
+/// `asynsend3`).
+///
+/// The tty is an asynchronous cdev: VFS hands a read/write/ioctl over and keeps
+/// running, so it can be inside a `SENDREC` to this server (a poll's
+/// `CDEV_SELECT`) when the reply is ready. A blocking `SEND` then crosses that
+/// sendrec and wedges both processes. An asynchronous send is queued, and the
+/// kernel skips it while the destination is `SENDING`, so it is delivered once
+/// VFS is back in its own receive loop, and cannot be mistaken for the select
+/// reply, which is sent directly because VFS is waiting for it.
+fn async_task_reply(endpt: i32, reply: &mut arch_common::ipc::Message) {
+    let r = unsafe {
+        minix_rt::asynsend3(
+            endpt,
+            reply as *const arch_common::ipc::Message as *const u8,
+            arch_common::ipc::AMF_NOREPLY,
+        )
+    };
+    if r < 0 {
+        // The 2*_NR_PROCS-slot table is full: fall back to a direct send rather
+        // than drop the reply and strand the caller.
+        let _ = unsafe {
+            minix_rt::syscall2(
+                minix_rt::SEND_CALL,
+                endpt as u64,
+                reply as *mut arch_common::ipc::Message as u64,
+            )
+        };
+    }
+}
+
 /// `chardriver_reply_task`, carrying a read's bytes inline.
 ///
 /// A suspended read is answered this way: VFS handed the request over without
@@ -2869,17 +2917,7 @@ pub fn chardriver_reply_task_data(endpt: i32, id: u32, status: i32, data: &[u8])
     unsafe {
         reply.m_payload.raw[8..8 + n].copy_from_slice(&data[..n]);
     }
-    // Blocking SEND: VFS handed the request over without waiting, so it may be
-    // busy when the answer is ready. A `SENDNB` would be refused (`ENOTREADY`)
-    // and the reply lost — the caller would then wait forever. The reference's
-    // `chardriver_reply_task` sends the same way.
-    let _ = unsafe {
-        minix_rt::syscall2(
-            minix_rt::SEND_CALL,
-            endpt as u64,
-            &mut reply as *mut arch_common::ipc::Message as u64,
-        )
-    };
+    async_task_reply(endpt, &mut reply);
     0
 }
 
@@ -2897,15 +2935,7 @@ pub fn chardriver_reply_task(endpt: i32, id: u32, status: i32) -> i32 {
         reply.m_payload.m2.m2i1 = status;
         reply.m_payload.m2.m2i2 = id as i32;
     }
-    // Blocking SEND (see `chardriver_reply_task_data`): the reply must land even
-    // though VFS no longer blocks waiting for it.
-    let _ = unsafe {
-        minix_rt::syscall2(
-            minix_rt::SEND_CALL,
-            endpt as u64,
-            &mut reply as *mut arch_common::ipc::Message as u64,
-        )
-    };
+    async_task_reply(endpt, &mut reply);
     0
 }
 
@@ -3026,6 +3056,11 @@ pub fn tty_server_main() {
                 let tp = unsafe { &mut *TTY_TABLE.as_ptr().add(i) };
                 handle_events(tp);
             }
+            // handle_events may have answered a request above; only now is it safe
+            // to wake a pty master's select waiter.
+            for idx in 0..NR_PTYS {
+                pty_select_wake(idx);
+            }
             arm_console_pump();
             continue;
         }
@@ -3040,6 +3075,9 @@ pub fn tty_server_main() {
                 CDEV_IOCTL => (unsafe { msg.m_payload.m2.m2l1 }) as u32,
                 _ => 0,
             };
+            // The minor, read before `handle_cdev_request` can overwrite the
+            // payload (a master read copies data into it).
+            let req_minor = unsafe { msg.m_payload.m2.m2i1 as u32 };
             let result = unsafe { handle_cdev_request(&mut msg, src_ep, call_type) };
             if result != EDONTREPLY {
                 match call_type {
@@ -3070,6 +3108,12 @@ pub fn tty_server_main() {
                         }
                     }
                 }
+            }
+            // The request's reply is out (inside handle_events for a suspended
+            // write, or just above otherwise). A pty master's readiness change can
+            // now be reported without crossing that reply.
+            if let Some((idx, _)) = minor_to_pty(req_minor) {
+                pty_select_wake(idx);
             }
             continue;
         }

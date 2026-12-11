@@ -1406,6 +1406,7 @@ const ARCH_GATES: &[(&str, &str)] = &[
     ("procfs", "x86"),
     ("burst", "x86"),
     ("ttytimeout", "x86"),
+    ("pty", "x86"),
     ("pipeblock", "x86"),
     ("threads", "x86"),
     ("eventfd", "x86"),
